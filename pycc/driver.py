@@ -593,8 +593,21 @@ def link(o, sdk, objs):
     srcs_seen = 0
     # o.link_args holds explicit object files and -l etc in order; compiled objects go first
     compiled = [x for x in objs if x not in o.link_args]
+    # options that clang's driver places before the inputs
+    args = list(o.link_args)
+    front = []
+    i = 0
+    rest = []
+    while i < len(args):
+        if args[i] in ('-bundle_loader', '-install_name', '-compatibility_version', '-current_version', '-exported_symbols_list', '-unexported_symbols_list', '-undefined', '-rpath') and i + 1 < len(args):
+            front += args[i:i + 2]
+            i += 2
+            continue
+        rest.append(args[i])
+        i += 1
+    cmd += front
     cmd += compiled
-    cmd += o.link_args
+    cmd += rest
     if not o.nostdlib:
         cmd.append('-lSystem')
     if o.verbose:
