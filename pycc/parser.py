@@ -357,6 +357,15 @@ class Parser:
         if t.kind != ID:
             return False
         s = t.text
+        if s == '__extension__':
+            try:
+                i = self.toks.index(t, self.pos)
+            except ValueError:
+                return True
+            j = i
+            while self.toks[j].text == '__extension__':
+                j += 1
+            return self.is_typename(self.toks[j])
         if s in TYPE_KEYWORDS:
             return True
         if s in self.keywords:
@@ -647,9 +656,7 @@ class Parser:
                 continue
             if s == 'void':
                 counter += VOID_
-            elif s in ('_Bool', 'bool'):
-                if s == 'bool' and not self.c23:
-                    break
+            elif s == '_Bool' or (s == 'bool' and self.c23):
                 counter += BOOL_
             elif s == 'char':
                 counter += CHAR_
@@ -733,10 +740,7 @@ class Parser:
             if is_complex and ty != 'auto':
                 if ty.kind not in (FLOAT, DOUBLE, LDOUBLE):
                     self.error('_Complex is only supported for floating types')
-                t2 = ty.copy()
-                t2.complex = True
-                t2.size = ty.size * 2
-                ty = t2
+                ty = complex_of(ty).qualified(ty.const, ty.volatile)
         if ty == 'auto':
             return 'auto'
         if const or volatile or restrict or atomic:
@@ -2253,6 +2257,17 @@ class Parser:
                 if ty.kind in (ARRAY, STRUCT, UNION):
                     self.init_list(it)
                     return
+                if ty.complex:
+                    self.next()
+                    base = cplx_base(ty)
+                    re = self.assign()
+                    im = Node('num', base, val=0.0)
+                    if self.accept(',') and not self.is_('}'):
+                        im = self.assign()
+                    self.accept(',')
+                    self.expect('}')
+                    it.expr = self.c_make(self.cast(re, base), self.cast(im, base), complex_of(base))
+                    return
                 # braces around scalar
                 self.next()
                 if self.is_('}'):
@@ -2759,6 +2774,16 @@ class Parser:
 
     def write_scalar(self, gi, e, ty, off):
         e = self.cast(e, ty)
+        if ty.complex:
+            try:
+                re, im = self.complex_const(e)
+            except NotConst:
+                self.error('initializer element is not a compile-time constant', e.tok)
+            fmt = '<f' if ty.kind == FLOAT else '<d'
+            es = 4 if ty.kind == FLOAT else 8
+            gi.data[off:off + es] = _struct.pack(fmt, re)
+            gi.data[off + es:off + 2 * es] = _struct.pack(fmt, im)
+            return
         if ty.is_float():
             try:
                 v = self.eval_float(e)
@@ -3100,6 +3125,10 @@ class Parser:
         et = e.ty
         if et is ty:
             return e
+        if (ty.complex or et.complex) and ty.kind not in (STRUCT, UNION):
+            if ty.complex and et.complex and ty.kind == et.kind:
+                return e
+            return self.complex_cast(e, ty)
         if ty.kind == VOID:
             return Node('cast', ty, a=e, tok=e.tok)
         e = self.rvalue(e)
@@ -3138,6 +3167,8 @@ class Parser:
 
     def to_cond(self, e):
         e = self.rvalue(e)
+        if e.ty.complex:
+            return self.complex_to_bool(e)
         if not e.ty.is_scalar():
             self.error('statement requires expression of scalar type', e.tok)
         return e
@@ -3162,6 +3193,8 @@ class Parser:
 
     def to_bool(self, e):
         e = self.rvalue(e)
+        if e.ty.complex:
+            return self.complex_to_bool(e)
         if e.kind == 'num':
             return Node('num', ty_bool, val=1 if e.val else 0, tok=e.tok)
         if e.ty.kind == BOOL:
@@ -3174,6 +3207,10 @@ class Parser:
         a = self.rvalue(a)
         b = self.rvalue(b)
         ta, tb = a.ty, b.ty
+        if ta.complex or tb.complex:
+            if kind in ('gt', 'ge', 'lt', 'le'):
+                self.error('invalid operands to comparison (complex)', tok)
+            return self.complex_binary(kind, a, b, tok)
         if kind == 'add':
             if ta.is_arith() and tb.is_arith():
                 return self.arith_node(kind, a, b, tok)
@@ -3257,7 +3294,10 @@ class Parser:
         return Node(kind, ct, a=a, b=b, tok=tok)
 
     def new_unary_neg(self, e, tok):
-        e = self.promote(self.rvalue(e))
+        e = self.rvalue(e)
+        if e.ty.complex:
+            return self.complex_unary('neg', e, tok)
+        e = self.promote(e)
         if e.kind == 'num':
             v = -e.val
             return Node('num', e.ty, val=v if isinstance(v, float) else wrap_int(v, e.ty), tok=tok)
@@ -3336,6 +3376,8 @@ class Parser:
         self.check_lvalue(lhs, tok)
         rhs = self.rvalue(rhs)
         lt = lhs.ty
+        if lt.complex or rhs.ty.complex:
+            return self.complex_opassign(op, lhs, rhs, tok)
         if lt.kind == PTR:
             if op not in ('add', 'sub') or not rhs.ty.is_integer():
                 self.error('invalid operands to compound assignment', tok)
@@ -3370,6 +3412,8 @@ class Parser:
         if self.is_('?'):
             tok = self.next()
             c = self.rvalue(c)
+            if c.ty.complex:
+                c = self.complex_to_bool(c)
             if self.is_(':'):
                 # GNU a ?: b
                 self.next()
@@ -3413,7 +3457,12 @@ class Parser:
         gnu = then is None
         t1 = c.ty if gnu else then.ty
         t2 = els.ty
-        if t1.is_arith() and t2.is_arith():
+        if (t1.complex or t2.complex) and t1.is_arith() and t2.is_arith() and not gnu:
+            ct = complex_of(self.c_common(then, els))
+            then = self.cast(then, ct)
+            els = self.cast(els, ct)
+            rt = ct
+        elif t1.is_arith() and t2.is_arith():
             ct = self.arith_common(c if gnu else then, els)
             if gnu:
                 res = Node('cond', ct, a=c, b=None, c=self.cast(els, ct), tok=tok)
@@ -3584,6 +3633,8 @@ class Parser:
             if s == '!':
                 self.next()
                 e = self.rvalue(self.cast_expr())
+                if e.ty.complex:
+                    e = self.complex_to_bool(e)
                 if not e.ty.is_scalar():
                     self.error('invalid argument type to unary !', t)
                 if e.kind == 'num' and not isinstance(e.val, float):
@@ -3591,7 +3642,10 @@ class Parser:
                 return Node('not', ty_int, a=e, tok=t)
             if s == '~':
                 self.next()
-                e = self.promote(self.rvalue(self.cast_expr()))
+                e = self.rvalue(self.cast_expr())
+                if e.ty.complex:
+                    return self.complex_unary('conj', e, t)
+                e = self.promote(e)
                 if not e.ty.is_integer():
                     self.error('invalid argument type to unary ~', t)
                 if e.kind == 'num':
@@ -3655,9 +3709,11 @@ class Parser:
             if s == '__real__' or s == '__imag__':
                 self.next()
                 e = self.cast_expr()
+                if e.ty.complex:
+                    return self.c_re(e) if s == '__real__' else self.c_im(e)
                 if s == '__real__':
                     return e
-                return Node('num', e.ty, val=0, tok=t)
+                return Node('comma', e.ty, a=Node('cast', ty_void, a=e), b=Node('num', e.ty, val=0), tok=t) if not self.is_pure(e) else Node('num', e.ty, val=0, tok=t)
         return self.postfix()
 
     def sizeof_node(self, ty, tok):
@@ -3921,6 +3977,14 @@ class Parser:
             return t.val
         sl = s.lower().replace("'", '')
         is_hex = sl.startswith('0x')
+        if sl[-1] in 'ij' or (len(sl) > 1 and sl[-2] in 'ij' and sl[-1] in 'fl') or (len(sl) > 2 and sl[-3:-1] in ('fi', 'li') ):
+            if not is_hex or 'p' in sl:
+                body = sl.replace('i', '').replace('j', '')
+                t2 = Tok(NUM, body, t.space, False, t.file, t.line)
+                n = self.parse_number(t2)
+                base = n.ty if n.ty.is_float() else ty_double
+                v = float(n.val)
+                return Node('cplx', complex_of(base), a=Node('num', base, val=0.0), b=Node('num', base, val=f32(v) if base.kind == FLOAT else v), tok=t)
         if (('.' in sl or 'e' in sl) and not is_hex) or (is_hex and 'p' in sl):
             # floating constant
             suf = ''
@@ -4015,6 +4079,8 @@ class Parser:
         if k == NUM:
             self.next()
             n = self.parse_number(t)
+            if n.kind == 'cplx':
+                return n
             return Node('num', n.ty, val=n.val, tok=t)
         if k == STR:
             return self.string_literal(t)
@@ -4364,6 +4430,24 @@ class Parser:
         if name in ('__builtin_fabs', '__builtin_fabsf', '__builtin_fabsl', '__builtin_sqrt', '__builtin_sqrtf', '__builtin_sqrtl'):
             ty = ty_float if name.endswith('f') else ty_double
             return Node('builtin', ty, val=name.rstrip('fl') if name.endswith(('ff', 'sf', 'tf', 'lf', 'sl', 'tl')) or name[-1] in 'fl' else name, lst=[self.cast(arg(0), ty)], tok=tok)
+        if name in ('__builtin_conj', '__builtin_conjf', '__builtin_conjl'):
+            a = arg(0)
+            a = self.cast(a, complex_of(ty_float if name.endswith('f') else ty_double)) if not a.ty.complex else a
+            return self.complex_unary('conj', a, tok)
+        if name in ('__builtin_creal', '__builtin_crealf', '__builtin_creall', '__builtin_cimag', '__builtin_cimagf', '__builtin_cimagl'):
+            a = arg(0)
+            if not a.ty.complex:
+                a = self.cast(a, complex_of(ty_float if name.endswith('f') else ty_double))
+            pre = []
+            re, im = self.c_parts(a, pre)
+            r = re if 'creal' in name else im
+            if pre:
+                r = Node('stmtexpr', r.ty, lst=pre + [Node('expr', a=r)], tok=tok)
+            return r
+        if name == '__builtin_complex':
+            a, b = arg(0), arg(1)
+            ct = self.arith_common(a, b)
+            return self.c_make(self.cast(a, ct), self.cast(b, ct), complex_of(ct), tok=tok)
         if name in ('__builtin_copysign', '__builtin_copysignf', '__builtin_copysignl'):
             ty = ty_float if name.endswith('f') else ty_double
             return Node('builtin', ty, val='__builtin_copysign', lst=[self.cast(arg(0), ty), self.cast(arg(1), ty)], tok=tok)
@@ -4613,3 +4697,230 @@ class Parser:
                 return Node('atomic_rmw', vty, val=(o, post), lst=[p, v], tok=tok)
             return Node('atomic_rmw', vty, val=(o, post), lst=[p, self.cast(v, vty)], tok=tok)
         self.error("unsupported builtin '%s'" % name, tok)
+
+
+# ----------------------------------------------------------------------
+# _Complex support (C99): complex values are pairs of floating values in
+# memory; arithmetic is lowered to operations on the real/imaginary parts.
+_CPLX_TYPES = {}
+_CPLX_MEMBERS = {}
+
+
+def complex_of(base):
+    k = base.kind
+    t = _CPLX_TYPES.get(k)
+    if t is None:
+        t = base.unqual().copy()
+        t.complex = True
+        t.size = base.size * 2
+        t.align = base.align
+        _CPLX_TYPES[k] = t
+    return t
+
+
+def cplx_base(ty):
+    return {FLOAT: ty_float, DOUBLE: ty_double, LDOUBLE: ty_ldouble}[ty.kind]
+
+
+def cplx_member(ty, part):
+    key = (ty.kind, part)
+    m = _CPLX_MEMBERS.get(key)
+    if m is None:
+        b = cplx_base(ty)
+        m = Member('__real__' if part == 0 else '__imag__', b, 0 if part == 0 else b.size)
+        _CPLX_MEMBERS[key] = m
+    return m
+
+
+class ComplexMixin:
+    def c_re(self, e):
+        if e.kind == 'cplx':
+            return e.a
+        m = cplx_member(e.ty, 0)
+        return Node('member', m.ty, a=e, val=m, tok=e.tok)
+
+    def c_im(self, e):
+        if e.kind == 'cplx':
+            return e.b
+        m = cplx_member(e.ty, 1)
+        return Node('member', m.ty, a=e, val=m, tok=e.tok)
+
+    def c_make(self, re, im, ty, pre=None, tok=None):
+        n = Node('cplx', ty, a=re, b=im, tok=tok)
+        if pre:
+            return Node('stmtexpr', ty, lst=pre + [Node('expr', a=n)], tok=tok)
+        return n
+
+    def c_parts(self, e, pre):
+        """Return (re, im) expressions for e (complex or real); may add temp stmts to pre."""
+        e = self.rvalue(e)
+        if not e.ty.complex:
+            if self.is_pure(e) or self.cur_fn is None:
+                return e, None
+            tmp = self.new_temp(e.ty.unqual())
+            tv = Node('var', tmp.ty, val=tmp, tok=e.tok)
+            pre.append(Node('expr', a=Node('assign', tmp.ty, a=tv, b=e, tok=e.tok)))
+            return tv, None
+        if e.kind == 'cplx' and self.is_pure(e.a) and self.is_pure(e.b):
+            return e.a, e.b
+        if self.cur_fn is None or (self.is_pure(e) and e.kind in ('var', 'member', 'deref')):
+            return self.c_re(e), self.c_im(e)
+        tmp = self.new_temp(e.ty)
+        tv = Node('var', tmp.ty, val=tmp, tok=e.tok)
+        pre.append(Node('expr', a=Node('assign', tmp.ty, a=tv, b=e, tok=e.tok)))
+        return self.c_re(tv), self.c_im(tv)
+
+    def c_common(self, a, b):
+        ba = cplx_base(a.ty) if a.ty.complex else a.ty
+        bb = cplx_base(b.ty) if b.ty.complex else b.ty
+        da = Node('num', ba, val=0)
+        db = Node('num', bb, val=0)
+        ct = self.arith_common(da, db)
+        if not ct.is_float():
+            ct = ty_double
+        return ct
+
+    def complex_cast(self, e, ty):
+        e = self.rvalue(e)
+        if ty.complex:
+            base = cplx_base(ty)
+            if not e.ty.complex:
+                if not e.ty.is_arith():
+                    self.error('invalid conversion to complex type', e.tok)
+                return self.c_make(self.cast(e, base), Node('num', base, val=0.0), complex_of(base), tok=e.tok)
+            if e.ty.kind == ty.kind:
+                return e
+            pre = []
+            re, im = self.c_parts(e, pre)
+            return self.c_make(self.cast(re, base), self.cast(im, base), complex_of(base), pre, e.tok)
+        # complex -> real / integer / bool
+        if ty.kind == BOOL:
+            return self.complex_to_bool(e)
+        if ty.kind == VOID:
+            return Node('cast', ty_void, a=e, tok=e.tok)
+        return self.cast(self.c_re(e), ty)
+
+    def complex_to_bool(self, e):
+        pre = []
+        re, im = self.c_parts(e, pre)
+        z = Node('num', re.ty, val=0.0)
+        r = Node('lor', ty_int, a=Node('ne', ty_int, a=re, b=z), b=Node('ne', ty_int, a=im, b=Node('num', im.ty, val=0.0)))
+        if pre:
+            r = Node('stmtexpr', ty_int, lst=pre + [Node('expr', a=r)])
+        return r
+
+    def complex_binary(self, kind, a, b, tok):
+        a = self.rvalue(a)
+        b = self.rvalue(b)
+        if kind in ('land', 'lor'):
+            if a.ty.complex:
+                a = self.complex_to_bool(a)
+            if b.ty.complex:
+                b = self.complex_to_bool(b)
+            return self.new_binary(kind, a, b, tok)
+        if not (a.ty.is_arith() and b.ty.is_arith()):
+            self.error('invalid operands to complex arithmetic', tok)
+        ct = self.c_common(a, b)
+        cty = complex_of(ct)
+        pre = []
+        ar, ai = self.c_parts(a, pre)
+        br, bi = self.c_parts(b, pre)
+        ar = self.cast(ar, ct)
+        br = self.cast(br, ct)
+        if ai is not None:
+            ai = self.cast(ai, ct)
+        if bi is not None:
+            bi = self.cast(bi, ct)
+        zero = Node('num', ct, val=0.0)
+
+        def bin(k, x, y):
+            return self.arith_node(k, x, y, tok)
+        if kind in ('add', 'sub'):
+            re = bin(kind, ar, br)
+            if ai is None and bi is None:
+                im = zero
+            elif bi is None:
+                im = ai
+            elif ai is None:
+                im = bi if kind == 'add' else self.new_unary_neg(bi, tok)
+            else:
+                im = bin(kind, ai, bi)
+            return self.c_make(re, im, cty, pre, tok)
+        if kind == 'mul':
+            if ai is None:
+                return self.c_make(bin('mul', ar, br), bin('mul', ar, bi), cty, pre, tok)
+            if bi is None:
+                return self.c_make(bin('mul', ar, br), bin('mul', ai, br), cty, pre, tok)
+            re = bin('sub', bin('mul', ar, br), bin('mul', ai, bi))
+            im = bin('add', bin('mul', ar, bi), bin('mul', ai, br))
+            return self.c_make(re, im, cty, pre, tok)
+        if kind == 'div':
+            if bi is None:
+                return self.c_make(bin('div', ar, br), bin('div', ai if ai is not None else zero, br), cty, pre, tok)
+            name = '__divsc3' if ct.kind == FLOAT else '__divdc3'
+            o = self.gmap.get(name)
+            if o is None:
+                o = Obj(name, func_type(cty, [(None, ct)] * 4, False))
+                o.is_func = True
+                o.asm_name = '_' + name
+                o.tok = tok
+                self.gmap[name] = o
+                self.globals.append(o)
+            fn = Node('addr', pointer_to(o.ty), a=Node('var', o.ty, val=o))
+            call = Node('call', cty, a=fn, lst=[ar, ai if ai is not None else zero, br, bi], val=o.ty, tok=tok)
+            if pre:
+                return Node('stmtexpr', cty, lst=pre + [Node('expr', a=call)], tok=tok)
+            return call
+        if kind in ('eq', 'ne'):
+            ai = ai if ai is not None else zero
+            bi = bi if bi is not None else zero
+            if kind == 'eq':
+                r = Node('land', ty_int, a=Node('eq', ty_int, a=ar, b=br), b=Node('eq', ty_int, a=ai, b=bi), tok=tok)
+            else:
+                r = Node('lor', ty_int, a=Node('ne', ty_int, a=ar, b=br), b=Node('ne', ty_int, a=ai, b=bi), tok=tok)
+            if pre:
+                r = Node('stmtexpr', ty_int, lst=pre + [Node('expr', a=r)], tok=tok)
+            return r
+        self.error('invalid operands to binary expression (complex)', tok)
+
+    def complex_unary(self, op, e, tok):
+        pre = []
+        re, im = self.c_parts(e, pre)
+        if op == 'neg':
+            return self.c_make(self.new_unary_neg(re, tok), self.new_unary_neg(im, tok), e.ty, pre, tok)
+        if op == 'conj':
+            return self.c_make(re, self.new_unary_neg(im, tok), e.ty, pre, tok)
+        self.error('invalid complex unary operation', tok)
+
+    def complex_opassign(self, op, lhs, rhs, tok):
+        # p = &lhs; *p = *p op rhs
+        lt = lhs.ty
+        pty = pointer_to(lt)
+        tmp = self.new_temp(pty)
+        tv = Node('var', pty, val=tmp, tok=tok)
+        st = [Node('expr', a=Node('assign', pty, a=tv, b=Node('addr', pty, a=lhs, tok=tok), tok=tok))]
+        d = Node('deref', lt, a=tv, tok=tok)
+        val = self.complex_binary(op, d, rhs, tok) if (lt.complex or rhs.ty.complex) else self.new_binary(op, d, rhs, tok)
+        st.append(Node('expr', a=self.new_assign(Node('deref', lt, a=tv, tok=tok), val, tok)))
+        return Node('stmtexpr', lt, lst=st + [Node('expr', a=Node('deref', lt, a=tv, tok=tok))], tok=tok)
+
+    def complex_const(self, e):
+        """Evaluate a constant complex expression -> (re, im) floats."""
+        e = self.rvalue(e)
+        if not e.ty.complex:
+            return float(self.eval_const(e)), 0.0
+        if e.kind == 'cplx':
+            return float(self.eval_const(e.a)), float(self.eval_const(e.b))
+        if e.kind == 'stmtexpr' and e.lst and e.lst[-1].kind == 'expr':
+            return self.complex_const(e.lst[-1].a)
+        src = self.static_struct_source(e)
+        if src is not None:
+            sz = cplx_base(e.ty).size
+            fmt = '<f' if sz == 4 else '<d'
+            return _struct.unpack(fmt, bytes(src.data[:sz]))[0], _struct.unpack(fmt, bytes(src.data[sz:2 * sz]))[0]
+        raise NotConst()
+
+
+for _k, _v in list(ComplexMixin.__dict__.items()):
+    if not _k.startswith('__'):
+        setattr(Parser, _k, _v)

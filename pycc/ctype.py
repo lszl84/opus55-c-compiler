@@ -331,6 +331,8 @@ def type_str(t):
 
 def is_hfa(t):
     """Homogeneous floating-point aggregate: returns (base_kind, count) or None."""
+    if t.complex:
+        return (FLOAT if t.kind == FLOAT else DOUBLE, 2)
     if not t.is_record() and t.kind != ARRAY:
         return None
     elems = []

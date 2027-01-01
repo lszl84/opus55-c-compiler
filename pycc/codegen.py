@@ -1226,7 +1226,7 @@ class CodeGen:
             elif is_fp(ty):
                 r = self.fpop()
                 self.e(A.fmov(0, r, is_dbl(ty)))
-            elif ty.kind in (STRUCT, UNION):
+            elif ty.kind in (STRUCT, UNION) or ty.complex:
                 r = self.ipop()
                 self.return_struct(r, ty)
             else:
@@ -1586,7 +1586,7 @@ class CodeGen:
         if k == 'cast' and n.ty.kind in (STRUCT, UNION, ARRAY):
             self.gen_addr(n.a)
             return
-        if n.ty.kind in (STRUCT, UNION, ARRAY):
+        if n.ty.kind in (STRUCT, UNION, ARRAY) or n.ty.complex:
             # rvalue aggregate: value is already an address
             self.gen_expr(n)
             return
@@ -2203,6 +2203,19 @@ class CodeGen:
             return
         self.e_var(Node('var', ty, val=o))
 
+    def e_cplx(self, n):
+        ty = n.ty
+        es = 4 if ty.kind == FLOAT else 8
+        slot = self.alloc_slot(2 * es, 16)
+        self.gen_expr(n.a)
+        r = self.fpop()
+        self.ldst('strs' if es == 4 else 'strd', r, FP, slot)
+        self.gen_expr(n.b)
+        r = self.fpop()
+        self.ldst('strs' if es == 4 else 'strd', r, FP, slot + es)
+        a = self.ipush()
+        self.add_imm(a, FP, slot)
+
     def e_str_lit(self, n):
         r = self.ipush()
         self.var_addr(r, n.val)
@@ -2508,7 +2521,7 @@ class CodeGen:
         a = self.itop()
         p = self.ipush()
         self.ldst('ldrx', p, a, 0)
-        if ty.kind in (STRUCT, UNION):
+        if ty.kind in (STRUCT, UNION) or ty.complex:
             if ty.size > 16:
                 self.add_imm(S0, p, 8)
                 self.ldst('strx', S0, a, 0)

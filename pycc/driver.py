@@ -317,7 +317,7 @@ def predefined_macros(o):
         extra.append('#define __STRICT_ANSI__ 1' if not o.gnu else '')
     if not o.gnu:
         extra.append('#define __STRICT_ANSI__ 1')
-    extra.append('#define __STDC_NO_COMPLEX__ 1')
+    extra.append('')
     extra.append('#define __STDC_NO_ATOMICS__ 1')
     extra.append('#define __STDC_NO_VLA__ 0' if False else '')
     extra.append('#define __STDC_IEC_559__ 1')
@@ -567,6 +567,16 @@ def assemble(o, sdk, path, outp, cpp):
     return r
 
 
+def find_compiler_rt():
+    import glob
+    for pat in ('/Library/Developer/CommandLineTools/usr/lib/clang/*/lib/darwin/libclang_rt.osx.a',
+                '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/*/lib/darwin/libclang_rt.osx.a'):
+        r = sorted(glob.glob(pat))
+        if r:
+            return r[-1]
+    return None
+
+
 def link(o, sdk, objs):
     out = o.output or 'a.out'
     ver = o.min_os or (11, 0)
@@ -610,6 +620,9 @@ def link(o, sdk, objs):
     cmd += rest
     if not o.nostdlib:
         cmd.append('-lSystem')
+        rt = find_compiler_rt()
+        if rt:
+            cmd.append(rt)
     if o.verbose:
         sys.stderr.write(' '.join(cmd) + '\n')
     r = subprocess.call(cmd)
