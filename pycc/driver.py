@@ -449,11 +449,13 @@ def main(argv=None):
         print('')
         return 0
     if o.verbose and not o.inputs:
-        sys.stderr.write('pycc version %s\nTarget: arm64-apple-darwin\n' % VERSION)
+        sys.stderr.write('pycc version %s (gcc version 4.2.1 compatible)\nTarget: arm64-apple-darwin\nThread model: posix\n' % VERSION)
         return 0
     if not o.inputs:
         sys.stderr.write('pycc: error: no input files\n')
         return 1
+    if o.verbose:
+        sys.stderr.write('pycc version %s (gcc version 4.2.1 compatible)\nTarget: arm64-apple-darwin\n' % VERSION)
     try:
         return run(o, sdk)
     except CompileError as e:

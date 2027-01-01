@@ -98,6 +98,13 @@ class Type:
         return t
 
     def qualified(self, const=False, volatile=False, restrict=False, atomic=False):
+        if self.kind == ARRAY and (const or volatile):
+            nb = self.base.qualified(const, volatile)
+            if nb is self.base:
+                return self
+            t = self.copy()
+            t.base = nb
+            return t
         if (const and not self.const) or (volatile and not self.volatile) or (restrict and not self.restrict) or (atomic and not self.atomic):
             t = self.copy()
             t.const = self.const or const

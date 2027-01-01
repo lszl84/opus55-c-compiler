@@ -623,3 +623,11 @@ def ands_imm(rd, rn, enc, x=True):
 
 def extr(rd, rn, rm, lsb):
     return 0x93C00000 | (rm << 16) | (lsb << 10) | (rn << 5) | rd
+
+
+def adc(rd, rn, rm, x=True):
+    return (0x9A000000 if x else 0x1A000000) | (rm << 16) | (rn << 5) | rd
+
+
+def sbc(rd, rn, rm, x=True):
+    return (0xDA000000 if x else 0x5A000000) | (rm << 16) | (rn << 5) | rd

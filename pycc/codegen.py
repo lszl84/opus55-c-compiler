@@ -2717,79 +2717,70 @@ class CodeGen:
         self.error('internal: unsupported builtin %s' % name, n.tok)
 
     def e_overflow(self, n):
+        """__builtin_{add,sub,mul}_overflow: exact 128-bit arithmetic, then range check."""
         op = n.val
         a, b, p = n.lst
         rty = n.c
-        rsz = rty.size
-        rs = not rty.unsigned
+        nbits = rty.size * 8
+        rs = not rty.unsigned and rty.kind != BOOL
+        a_s = not (a.ty.unsigned or a.ty.kind == PTR)
+        b_s = not (b.ty.unsigned or b.ty.kind == PTR)
         self.gen_expr(p)
         self.gen_expr(a)
-        self.convert(a.ty, ty_ulong if a.ty.unsigned else ty_long)
+        self.convert(a.ty, ty_long if a_s else ty_ulong)
         self.gen_expr(b)
-        self.convert(b.ty, ty_ulong if b.ty.unsigned else ty_long)
+        self.convert(b.ty, ty_long if b_s else ty_ulong)
         rb = self.ipop()
         ra = self.ipop()
         rp = self.itop()
-        small = a.ty.size <= 4 and b.ty.size <= 4
-        if small or rsz < 8:
-            if small:
-                # exact in 64-bit signed
-                if op == 'add':
-                    self.e(A.add_reg(S3, ra, rb))
-                elif op == 'sub':
-                    self.e(A.sub_reg(S3, ra, rb))
-                else:
-                    self.e(A.mul(S3, ra, rb))
-                self.e(A.movz(S2, 0, 0))
-            else:
-                # 64-bit operands with small result: compute with flags, then range check
-                if op == 'add':
-                    self.e(A.adds_reg(S3, ra, rb))
-                elif op == 'sub':
-                    self.e(A.subs_reg(S3, ra, rb))
-                else:
-                    self.e(A.mul(S3, ra, rb))
-                    self.e(A.smulh(S0, ra, rb))
-                    self.e(A.cmp_reg(S0, S3, True) if False else A.asr_imm(S1, S3, 63))
-                    self.e(A.cmp_reg(S0, S1))
-                    self.e(A.cset(S2, A.NE, True))
-                if op != 'mul':
-                    self.e(A.cset(S2, A.VS, True))
-            # range check of S3 in rty
-            bits = rsz * 8
-            if bits < 64:
-                if rs:
-                    self.e(A.sbfx(S0, S3, 0, bits))
-                else:
-                    self.e(A.ubfx(S0, S3, 0, bits))
+        # high parts (sign extension) in S0 / S1
+        if a_s:
+            self.e(A.asr_imm(S0, ra, 63))
+        else:
+            self.e(A.movz(S0, 0))
+        if b_s:
+            self.e(A.asr_imm(S1, rb, 63))
+        else:
+            self.e(A.movz(S1, 0))
+        unsigned128 = False
+        if op == 'add':
+            self.e(A.adds_reg(S3, ra, rb))
+            self.e(A.adc(S2, S0, S1))
+        elif op == 'sub':
+            self.e(A.subs_reg(S3, ra, rb))
+            self.e(A.sbc(S2, S0, S1))
+        else:
+            self.e(A.mul(S3, ra, rb))
+            self.e(A.umulh(S2, ra, rb))
+            if a_s:
+                self.e(A.and_reg(S0, S0, rb))
+                self.e(A.sub_reg(S2, S2, S0))
+            if b_s:
+                self.e(A.and_reg(S1, S1, ra))
+                self.e(A.sub_reg(S2, S2, S1))
+            unsigned128 = not a_s and not b_s
+        # store truncated result
+        self.ldst(store_op(rty) if rty.kind != BOOL else 'strb', S3, rp, 0)
+        # overflow flag -> rp
+        if rs and not unsigned128:
+            self.e(A.asr_imm(S0, S3, 63))
+            self.e(A.cmp_reg(S2, S0))
+            self.e(A.cset(S1, A.NE, True))
+            if nbits < 64:
+                self.e(A.sbfx(S0, S3, 0, nbits))
                 self.e(A.cmp_reg(S0, S3))
                 self.e(A.cset(S0, A.NE, True))
-                self.e(A.orr_reg(S2, S2, S0))
-            else:
-                if not rs:
-                    # unsigned 64-bit result of signed small computation: negative -> overflow
-                    self.e(A.lsr_imm(S0, S3, 63))
-                    self.e(A.orr_reg(S2, S2, S0))
+                self.e(A.orr_reg(S1, S1, S0))
         else:
-            sig = rs and not (a.ty.unsigned and b.ty.unsigned)
-            if op == 'add':
-                self.e(A.adds_reg(S3, ra, rb))
-                self.e(A.cset(S2, A.VS if sig else A.HS, True))
-            elif op == 'sub':
-                self.e(A.subs_reg(S3, ra, rb))
-                self.e(A.cset(S2, A.VS if sig else A.LO, True))
-            else:
-                self.e(A.mul(S3, ra, rb))
-                if sig:
-                    self.e(A.smulh(S0, ra, rb))
-                    self.e(A.asr_imm(S1, S3, 63))
-                    self.e(A.cmp_reg(S0, S1))
-                else:
-                    self.e(A.umulh(S0, ra, rb))
-                    self.e(A.cmp_imm(S0, 0))
-                self.e(A.cset(S2, A.NE, True))
-        self.ldst(store_op(rty), S3, rp, 0)
-        self.e(A.mov_reg(rp, S2, False))
+            self.e(A.cmp_imm(S2, 0))
+            self.e(A.cset(S1, A.NE, True))
+            lim = nbits - 1 if rs else nbits
+            if lim < 64:
+                self.e(A.lsr_imm(S0, S3, lim))
+                self.e(A.cmp_imm(S0, 0))
+                self.e(A.cset(S0, A.NE, True))
+                self.e(A.orr_reg(S1, S1, S0))
+        self.e(A.mov_reg(rp, S1, False))
 
     # ---- atomics
     def e_atomic_rmw(self, n):
