@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+import os, sys, threading
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from pycc.driver import main
+
+def _run():
+    global _rc
+    try:
+        _rc = main()
+    except SystemExit as e:
+        _rc = e.code if isinstance(e.code, int) else (1 if e.code else 0)
+        if isinstance(e.code, str):
+            sys.stderr.write(e.code + '\n')
+
+_rc = 1
+sys.setrecursionlimit(100000)
+threading.stack_size(512 * 1024 * 1024)
+t = threading.Thread(target=_run)
+t.start()
+t.join()
+sys.stdout.flush()
+os._exit(_rc or 0)
