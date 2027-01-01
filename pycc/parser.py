@@ -3186,7 +3186,7 @@ class Parser:
             if ta.is_arith() and tb.is_arith():
                 return self.arith_node(kind, a, b, tok)
             if ta.kind == PTR and tb.is_integer():
-                return self.ptr_add(a, self.new_unary_neg(b, tok), tok)
+                return self.ptr_add(a, self.new_unary_neg(self.cast(self.promote(b), ty_long), tok), tok)
             if ta.kind == PTR and tb.kind == PTR:
                 es = self.elem_size_node(ta.base) if ta.base.kind != VOID else Node('num', ty_long, val=1)
                 d = Node('sub', ty_long, a=self.cast(a, ty_long), b=self.cast(b, ty_long), tok=tok)

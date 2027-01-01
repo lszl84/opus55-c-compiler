@@ -23,6 +23,27 @@ def find_sdk():
         return SDK
 
 
+def default_min_os(sdk):
+    env = os.environ.get('MACOSX_DEPLOYMENT_TARGET')
+    v = None
+    if env:
+        v = env
+    else:
+        try:
+            import json
+            with open(os.path.join(sdk, 'SDKSettings.json')) as f:
+                v = json.load(f).get('Version')
+        except Exception:
+            v = None
+    if not v:
+        return (11, 0)
+    parts = v.split('.')
+    try:
+        return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+    except ValueError:
+        return (11, 0)
+
+
 class Options:
     def __init__(self):
         self.inputs = []          # (path, lang)
@@ -408,6 +429,8 @@ def main(argv=None):
         argv = sys.argv[1:]
     o = parse_args(argv)
     sdk = o.sysroot or find_sdk()
+    if o.min_os is None:
+        o.min_os = default_min_os(sdk)
     if o.print_only:
         po = o.print_only
         if po == '--version':
