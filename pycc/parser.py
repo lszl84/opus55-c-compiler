@@ -1922,6 +1922,8 @@ class Parser:
                         o.has_vla = True
                         self.cur_fn.has_vla = True
                         res.append(Node('vla_alloc', val=o, a=Node('var', ty_ulong, val=ty.vla_size), tok=name))
+                    elif ty.kind == PTR:
+                        self.prepare_vla(ty, res)
                     self.scopes[-1].vars[name.text] = o
                     if self.accept('='):
                         res.extend(self.local_initializer(o, name))
@@ -1967,9 +1969,23 @@ class Parser:
         self.vla_stmts.append(Node('expr', a=self.new_assign(Node('var', ty_ulong, val=v), e, None, init=True)))
 
     def elem_size_node(self, ty):
-        if ty.kind == ARRAY and ty.vla_size is not None:
-            return Node('var', ty_ulong, val=ty.vla_size)
+        if ty.kind == ARRAY:
+            if ty.vla_size is not None:
+                return Node('var', ty_ulong, val=ty.vla_size)
+            if ty.vla_len is not None or ty.base.has_vla():
+                # size not precomputed (e.g. VLA type in a cast): compute inline
+                n = self.cast(ty.vla_len, ty_ulong) if ty.vla_len is not None else Node('num', ty_ulong, val=ty.len)
+                return self.new_binary('mul', n, self.elem_size_node(ty.base), None)
         return Node('num', ty_ulong, val=ty.size)
+
+    def prepare_vla(self, ty, out):
+        t = ty
+        while t.kind == PTR:
+            t = t.base
+        if t.kind == ARRAY and t.has_vla() and self.cur_fn is not None:
+            self.vla_stmts = out
+            self.compute_vla_sizes(t)
+            self.vla_stmts = None
 
     def stmt(self):
         t = self.toks[self.pos]
@@ -2850,6 +2866,8 @@ class Parser:
                 cv = r[0] is not None or r[1] != 0
             else:
                 cv = self.eval_const(c)
+            if e.b is None:
+                return self.eval_const(self.cast(c, e.ty)) if cv else self.eval_const(e.c)
             return self.eval_const(e.b if cv else e.c)
         if k == 'comma':
             return self.eval_const(e.b)
@@ -2978,6 +2996,8 @@ class Parser:
                 cv = r[0] is not None or r[1] != 0
             else:
                 cv = self.eval_const(c)
+            if e.b is None:
+                return self.eval_reloc(c) if cv else self.eval_reloc(e.c)
             return self.eval_reloc(e.b if cv else e.c)
         if k == 'comma':
             return self.eval_reloc(e.b)
@@ -4222,17 +4242,8 @@ class Parser:
             e = self.assign()
             self.in_sizeof -= 1
             self.expect(')')
-            try:
-                e2 = self.rvalue(e)
-                if e2.kind == 'num':
-                    v = 1
-                elif e2.ty.is_scalar():
-                    self.eval_const(e2)
-                    v = 1
-                else:
-                    v = 0
-            except NotConst:
-                v = 0
+            e2 = self.rvalue(e)
+            v = 1 if self.gcc_const_p(e2) else 0
             if e.kind == 'var' and e.val.is_string:
                 v = 1
             return Node('num', ty_int, val=v, tok=tok)
@@ -4400,6 +4411,55 @@ class Parser:
             # math functions etc.
             return self.call_named(base, args, tok)
         self.error("use of unknown builtin '%s'" % name, tok)
+
+    def is_pure(self, e):
+        k = e.kind
+        if k in ('num', 'var'):
+            return True
+        if k in ('call', 'assign', 'opassign', 'preinc', 'predec', 'postinc', 'postdec', 'stmtexpr', 'va_arg',
+                 'atomic_rmw', 'atomic_cas', 'atomic_store', 'alloca', 'complit'):
+            return False
+        for c in (e.a, e.b, e.c):
+            if isinstance(c, Node) and not self.is_pure(c):
+                return False
+        return True
+
+    def gcc_const_p(self, e):
+        """Approximate GCC's __builtin_constant_p folding."""
+        k = e.kind
+        if k == 'num':
+            return True
+        if k == 'comma':
+            return False
+        if not e.ty.is_scalar():
+            return False
+        if k == 'land' or k == 'lor':
+            for x in (e.a, e.b):
+                try:
+                    v = self.eval_const(x)
+                except NotConst:
+                    continue
+                if (k == 'land' and not v) or (k == 'lor' and v):
+                    return self.is_pure(e.a) and self.is_pure(e.b)
+        if k == 'mul':
+            for x in (e.a, e.b):
+                if x.kind == 'num' and x.val == 0:
+                    return self.is_pure(e.a) and self.is_pure(e.b)
+        if k == 'cond' and e.b is not None:
+            if self.gcc_const_p(e.a):
+                try:
+                    cv = self.eval_const(e.a)
+                except NotConst:
+                    # folded via land/lor
+                    cv = 0 if e.a.kind == 'land' else 1
+                return self.gcc_const_p(e.b if cv else e.c)
+        if k == 'cast':
+            return self.gcc_const_p(e.a) if e.a.ty.is_scalar() else False
+        try:
+            self.eval_const(e)
+            return True
+        except NotConst:
+            return False
 
     def make_string_node(self, s):
         data = s.encode('latin-1')

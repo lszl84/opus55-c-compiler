@@ -323,6 +323,7 @@ def make_pp(o, sdk):
         'isystem': o.isystem,
         'sys_include_dirs': sysdirs + o.idirafter,
         'framework_dirs': fw,
+        'warn_redef': o.warnings,
     }
     pp = Preprocessor(opts)
     pp.define_text(predefined_macros(o), '<built-in>')
@@ -471,7 +472,7 @@ def run(o, sdk):
                         body += t.text
                     out.write('#define %s %s\n' % (head, body))
                 continue
-            format_tokens(toks, out)
+            format_tokens(toks, out, not o.no_line_markers)
             if o.dep_md:
                 tgt = o.dep_targets[0] if o.dep_targets else os.path.splitext(os.path.basename(path))[0] + '.o'
                 df = o.dep_file or os.path.splitext(o.output or os.path.basename(path))[0] + '.d'

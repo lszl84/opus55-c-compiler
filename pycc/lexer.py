@@ -137,10 +137,6 @@ def lex(src, filename, line_base=1):
         elif g == 4:
             kind = CHR
         else:
-            if text == '\\':
-                # stray backslash (e.g. backslash-space-newline handled above) -> whitespace
-                space = True
-                continue
             kind = OTHER
         append(Tok(kind, text, space, bol, fname, line))
         bol = False

@@ -267,6 +267,14 @@ class Preprocessor:
                         nt.space = True
                         stack[-1] = nt
                 return True
+            if m.va == '##':
+                out = self.subst(m, body, {}, hs, t)
+                if not out:
+                    return True
+                out[0] = out[0].copy()
+                out[0].space = t.space
+                stack.extend(reversed(out))
+                return True
             out = []
             line = t.line
             fname = t.file
@@ -508,6 +516,8 @@ class Preprocessor:
                     toks[0].space = t.space
                 for x in toks:
                     x.hide = hs if x.hide is None else (x.hide | hs)
+                    x.line = line
+                    x.file = fname
                 if paste_next:
                     paste_next = False
                     if toks:
@@ -715,6 +725,8 @@ class Preprocessor:
         elif name in ('elif', 'elifdef', 'elifndef', 'else'):
             if not self.cond:
                 self.error(t, '#%s without #if' % name)
+            if fr is not None and fr.guard_state == 1 and len(self.cond) == fr.cond_depth + 1:
+                fr.guard_state = 4
             c = self.cond[-1]
             if c[2]:
                 self.error(t, '#%s after #else' % name)
@@ -784,6 +796,10 @@ class Preprocessor:
                         depth -= 1
                     continue
                 c = self.cond[-1]
+                if name in ('else', 'elif', 'elifdef', 'elifndef'):
+                    fr = self.frames[-1]
+                    if fr.guard_state == 1 and len(self.cond) == fr.cond_depth + 1:
+                        fr.guard_state = 4
                 if name == 'endif':
                     stack.pop()
                     self.skip_line()
@@ -868,9 +884,13 @@ class Preprocessor:
             m = Macro(name, True, params, va, self.clean_body(body))
         else:
             m = Macro(name, False, [], None, self.clean_body(line[1:]))
+            if any(b.kind == PUNCT and b.text == '##' for b in m.body):
+                m.va = '##'   # marker: object-like macro with token pasting
         old = self.macros.get(name)
         if old is not None and old.builtin is None and not old.same(m) and not self.opts.get('quiet_redef'):
-            pass  # redefinition warning suppressed
+            if not nt.file.startswith('<') and self.opts.get('warn_redef', True):
+                import sys
+                sys.stderr.write('%s:%d: warning: %s redefined\n' % (nt.file, nt.line, name))
         self.macros[name] = m
 
     def clean_body(self, body):
@@ -912,8 +932,6 @@ class Preprocessor:
             for x in ex[1:]:
                 if x.text == '>':
                     break
-                if x.space and parts:
-                    parts.append(' ')
                 parts.append(x.text)
             return ''.join(parts), True
         self.error(t, '#include expects "FILENAME" or <FILENAME>')
@@ -1263,35 +1281,86 @@ class IfEval:
         return c
 
 
-def format_tokens(toks, out):
+_wordch = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$.')
+
+
+def _need_space(prev, t):
+    """Would writing prev and t adjacently change the tokenization?"""
+    a = prev.text
+    b = t.text
+    if not a or not b:
+        return False
+    ca = a[-1]
+    cb = b[0]
+    pk = prev.kind
+    if pk == NUM:
+        if cb in _wordch or (cb in '+-' and ca in 'eEpP'):
+            return True
+        return False
+    if pk == ID:
+        if cb in _wordch and cb != '.':
+            return True
+        if t.kind in (STR, CHR) and a in ('L', 'u', 'U', 'u8'):
+            return True
+        return False
+    if pk == PUNCT:
+        if t.kind == NUM:
+            return ca == '.' or (a in ('+', '-') and False)
+        if t.kind in (PUNCT, OTHER):
+            from .lexer import lex
+            r = lex(a + b, '')
+            return len(r) != 2 or r[0].text != a
+    return False
+
+
+def format_tokens(toks, out, line_markers=True):
     """Write preprocessed tokens as text (for -E)."""
     write = out.write
     cur_file = None
     cur_line = 0
     first = True
+    prev = None
     for t in toks:
         if t.kind == EOF:
             break
         if t.kind == PRAGMA:
             write('\n#pragma ' + ' '.join(x.text for x in t.val) + '\n')
             cur_line += 1
+            prev = None
             continue
-        if t.file != cur_file or t.line < cur_line or t.line > cur_line + 8:
+        if not line_markers:
+            if t.file != cur_file or t.line != cur_line:
+                if not first:
+                    write('\n')
+                cur_file = t.file
+                cur_line = t.line
+                write(t.text)
+                first = False
+                prev = t
+                continue
+        elif t.file != cur_file or t.line < cur_line or t.line > cur_line + 8:
             if not first:
                 write('\n')
             write('# %d "%s"\n' % (t.line, t.file))
             cur_file = t.file
             cur_line = t.line
+            if t.space:
+                write(' ')
             write(t.text)
             first = False
+            prev = t
             continue
-        if t.line > cur_line:
+        elif t.line > cur_line:
             write('\n' * (t.line - cur_line))
             cur_line = t.line
+            if t.space:
+                write(' ')
             write(t.text)
+            prev = t
             continue
-        if t.space:
+        if t.space or (prev is not None and _need_space(prev, t)):
             write(' ')
         write(t.text)
+        prev = t
         first = False
     write('\n')

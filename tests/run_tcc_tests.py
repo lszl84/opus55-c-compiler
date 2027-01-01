@@ -19,7 +19,7 @@ SKIP = {
     '125_atomic_misc', '128_run_atexit',   # -dt (tcc-internal multi-snippet tests)
     '138_arm64_encoding', '140_arm64_extasm',   # tcc's own assembler syntax tests
     '104_inline',   # needs ELF weak-undefined symbols (clang on macOS fails to link it too)
-    '120_alias',    # __attribute__((alias)) is not supported on Mach-O (clang errors too)
+    '120_alias',    # asm labels assume no leading underscore unless tcc's __leading_underscore is defined
     '70_floating_point_literals',  # expected output contains TCC-only binary float literals (#ifdef __TINYC__)
 }
 ARGS = {'31_args': ['arg1', 'arg2', 'arg3', 'arg4', 'arg5'],

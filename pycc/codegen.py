@@ -173,6 +173,26 @@ class CodeGen:
                 off = sec.align_to(8)
                 sec.data += bytes(8)
                 sec.relocs.append((off, ARM64_RELOC_UNSIGNED, stub, 0, 3, 0))
+        # aliases: define the alias symbol at the target's address (same object file only)
+        for o in p.globals:
+            if o.alias:
+                tgt = p.gmap.get(o.alias)
+                tname = tgt.asm_name if tgt is not None else '_' + o.alias
+                ts = self.obj.symbols.get(tname)
+                if ts is None or not ts.defined:
+                    if tgt is not None and ((tgt.is_func and tgt.body is not None) or (not tgt.is_func and (tgt.is_def or tgt.tentative))) and tgt.uid not in self.queued:
+                        self.ref(tgt)
+                        while self.worklist:
+                            w = self.worklist.pop()
+                            if w.is_func and w.body is not None and self.func_emitted_kind(w) is not None:
+                                self.gen_function(w)
+                            elif not w.is_func:
+                                self.emit_data(w)
+                        ts = self.obj.symbols.get(tname)
+                if ts is None or not ts.defined:
+                    self.error("alias '%s' refers to undefined symbol '%s'" % (o.name, o.alias), o.tok)
+                self.obj.define(o.asm_name, ts.section, ts.value, external=not o.is_static, weak=o.weak,
+                                private_extern=o.visibility == 'hidden')
         # undefined references: mark weak refs
         for o in p.globals:
             if o.weak and not self.is_defined_here(o):
