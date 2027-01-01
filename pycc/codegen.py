@@ -110,7 +110,7 @@ class CodeGen:
             return 'local'
         if o.is_inline:
             if o.gnu_inline and o.has_extern_decl:
-                return None   # gnu extern inline: never emitted
+                return 'local'   # gnu extern inline: we don't inline, so emit a private copy
             if o.gnu_inline and not o.has_extern_decl:
                 return 'global'
             if o.all_inline and not o.has_extern_decl:
@@ -442,7 +442,7 @@ class CodeGen:
     def ipush(self):
         n = self.ni
         if n >= len(INT_TEMPS):
-            self.error('expression too complex (out of registers)')
+            self.error('expression too complex (out of registers)', getattr(self, 'cur_tok', None))
         self.ni = n + 1
         if n + 1 > self.max_ni:
             self.max_ni = n + 1
@@ -458,7 +458,7 @@ class CodeGen:
     def fpush(self):
         n = self.nf
         if n >= len(FP_TEMPS):
-            self.error('expression too complex (out of fp registers)')
+            self.error('expression too complex (out of fp registers)', getattr(self, 'cur_tok', None))
         self.nf = n + 1
         if n + 1 > self.max_nf:
             self.max_nf = n + 1
@@ -992,6 +992,8 @@ class CodeGen:
     # statements
     def gen_stmt(self, n):
         k = n.kind
+        if n.tok is not None:
+            self.cur_tok = n.tok
         m = getattr(self, 's_' + k, None)
         if m is None:
             self.error('internal: unknown statement kind %s' % k, n.tok)
@@ -2323,35 +2325,66 @@ class CodeGen:
             types.append(a.ty)
         variadic_from = nparams if fty.variadic else None
         plans, stack_size = self.classify(types, variadic_from)
-        # evaluate args onto the register stacks
-        for a, pl in zip(args, plans):
-            self.gen_expr(a)
-        # now move into place: stack args first
-        self.max_out = max(self.max_out, stack_size)
-        # compute positions of arg values on stacks
-        ii = self.ni
-        ff = self.nf
+        # evaluate args onto the register stacks (or into frame slots if there are too many)
+        n_i = sum(1 for a in args if not is_fp(a.ty))
+        n_f = len(args) - n_i
+        slot_mode = self.ni + n_i > len(INT_TEMPS) - 5 or self.nf + n_f > len(FP_TEMPS) - 4
         locs = []
-        for a, pl in reversed(list(zip(args, plans))):
-            if is_fp(a.ty):
-                ff -= 1
-                locs.append(('f', FP_TEMPS[ff]))
-            else:
-                ii -= 1
-                locs.append(('i', INT_TEMPS[ii]))
-        locs.reverse()
+        if slot_mode:
+            for a, pl in zip(args, plans):
+                self.gen_expr(a)
+                off = self.alloc_slot(8, 8)
+                if is_fp(a.ty):
+                    self.ldst('strd', self.fpop(), FP, off)
+                    locs.append(('sf', off))
+                else:
+                    self.ldst('strx', self.ipop(), FP, off)
+                    locs.append(('si', off))
+            ii, ff = self.ni, self.nf
+        else:
+            for a, pl in zip(args, plans):
+                self.gen_expr(a)
+            ii = self.ni
+            ff = self.nf
+            for a, pl in reversed(list(zip(args, plans))):
+                if is_fp(a.ty):
+                    ff -= 1
+                    locs.append(('f', FP_TEMPS[ff]))
+                else:
+                    ii -= 1
+                    locs.append(('i', INT_TEMPS[ii]))
+            locs.reverse()
+        self.max_out = max(self.max_out, stack_size)
+
+        def val(loc, scratch_i=S2, scratch_f=FS0):
+            k, r = loc
+            if k == 'i' or k == 'f':
+                return r
+            if k == 'si':
+                self.ldst('ldrx', scratch_i, FP, r)
+                return scratch_i
+            self.ldst('ldrd', scratch_f, FP, r)
+            return scratch_f
         # large struct copies by reference
-        for (kind, reg), pl, a in zip(locs, plans, args):
+        for i, (loc, pl, a) in enumerate(zip(locs, plans, args)):
             if pl.kind in ('ref', 'stack_ref'):
                 slot = self.alloc_slot((a.ty.size + 15) // 16 * 16, max(16, a.ty.align))
+                src = val(loc)
                 self.add_imm(S3, FP, slot)
-                self.copy_mem(S3, reg, a.ty.size)
-                self.add_imm(reg, FP, slot)
-        for (kind, reg), pl, a in zip(locs, plans, args):
+                self.copy_mem(S3, src, a.ty.size)
+                if loc[0] == 'si':
+                    self.add_imm(S2, FP, slot)
+                    self.ldst('strx', S2, FP, loc[1])
+                else:
+                    self.add_imm(loc[1], FP, slot)
+        for loc, pl, a in zip(locs, plans, args):
             k = pl.kind
             if k == 'stack':
                 ty = a.ty
+                reg = val(loc)
                 if is_fp(ty):
+                    if loc[0] == 'sf' and not is_dbl(ty) and pl.size != 8:
+                        pass
                     self.ldst('strd' if (is_dbl(ty) or pl.size == 8) else 'strs', reg, SP, pl.stack_off)
                 else:
                     if pl.size == 8 and ty.size < 8:
@@ -2364,25 +2397,33 @@ class CodeGen:
                     else:
                         self.ldst(store_op(ty) if ty.kind != PTR else 'strx', reg, SP, pl.stack_off)
             elif k == 'stack_agg':
+                reg = val(loc)
                 self.add_imm(S3, SP, pl.stack_off)
                 self.copy_mem(S3, reg, a.ty.size)
             elif k == 'stack_ref':
+                reg = val(loc)
                 self.ldst('strx', reg, SP, pl.stack_off)
         # register args
-        for (kind, reg), pl, a in zip(locs, plans, args):
+        for loc, pl, a in zip(locs, plans, args):
             k = pl.kind
-            if k == 'x':
-                self.e(A.mov_reg(pl.regs[0], reg, True))
-            elif k == 'ref':
-                self.e(A.mov_reg(pl.regs[0], reg, True))
+            if k == 'x' or k == 'ref':
+                if loc[0] == 'si':
+                    self.ldst('ldrx', pl.regs[0], FP, loc[1])
+                else:
+                    self.e(A.mov_reg(pl.regs[0], loc[1], True))
             elif k == 'f':
-                self.e(A.fmov(pl.regs[0], reg, is_dbl(a.ty)))
+                if loc[0] == 'sf':
+                    self.ldst('ldrd', pl.regs[0], FP, loc[1])
+                else:
+                    self.e(A.fmov(pl.regs[0], loc[1], is_dbl(a.ty)))
             elif k == 'hfa':
+                reg = val(loc)
                 bk, cnt = pl.hfa
                 es = 4 if bk == FLOAT else 8
                 for i, rr in enumerate(pl.regs):
                     self.ldst('ldrs' if es == 4 else 'ldrd', rr, reg, i * es)
             elif k == 'agg':
+                reg = val(loc)
                 size = a.ty.size
                 off = 0
                 for i, rr in enumerate(pl.regs):
