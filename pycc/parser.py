@@ -1932,6 +1932,7 @@ class Parser:
                         if not isinstance(fn, Obj):
                             self.error("cleanup function '%s' not found" % o.cleanup, name)
                         res.append(Node('cleanup_reg', val=(o, fn), tok=name))
+                        self.cur_fn.labels['__has_cleanup__'] = True
             if self.accept(','):
                 continue
             self.expect(';')
@@ -4457,6 +4458,23 @@ class Parser:
         return n
 
     def atomic_builtin(self, name, args, tok):
+        res = self.atomic_builtin2(name, args, tok)
+        # evaluate ignored (memory order / weak) arguments for their side effects
+        nused = {'__atomic_load_n': 1, '__atomic_load': 2, '__atomic_store_n': 2, '__atomic_store': 2,
+                 '__atomic_exchange_n': 2, '__atomic_exchange': 3, '__atomic_compare_exchange_n': 3,
+                 '__atomic_compare_exchange': 3, '__atomic_test_and_set': 1, '__atomic_clear': 1,
+                 '__atomic_thread_fence': 0, '__atomic_signal_fence': 0}.get(name)
+        if nused is None and name.startswith('__atomic_') and 'lock_free' not in name:
+            nused = 2
+        if nused is not None:
+            for a in args[nused:]:
+                a = self.rvalue(a)
+                if a.kind != 'num':
+                    e = Node('cast', ty_void, a=a, tok=tok)
+                    res = Node('comma', res.ty, a=e, b=res, tok=tok)
+        return res
+
+    def atomic_builtin2(self, name, args, tok):
         def arg(i):
             return self.rvalue(args[i])
         if name in ('__sync_synchronize', '__atomic_thread_fence', '__atomic_signal_fence'):

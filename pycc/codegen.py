@@ -482,6 +482,10 @@ class CodeGen:
         self.user_labels = {}
         self.alloca_fixups = []
         self.cleanups = [[]]
+        self.block_path = []
+        self.label_paths = {}
+        if fn.labels is not None and fn.labels.get('__has_cleanup__'):
+            self.collect_label_paths(fn.body, [])
         self.vla_stack = []
         self.base_sp_fixups = []
         self.vla_restore = fn.has_vla and not fn.calls_alloca
@@ -982,8 +986,10 @@ class CodeGen:
             self.e(A.mov_sp(S0, SP))
             self.ldst('strx', S0, FP, slot)
         self.cleanups.append([])
+        self.block_path.append(id(n))
         for s in n.lst:
             self.gen_stmt(s)
+        self.block_path.pop()
         cl = self.cleanups.pop()
         self.emit_cleanups(cl)
         if vla:
@@ -1001,6 +1007,27 @@ class CodeGen:
                 self.base_sp_fixups.append(self.pos())
                 self.e(A.NOP)
                 self.e(A.NOP)
+
+    def collect_label_paths(self, n, path):
+        if n is None or not isinstance(n, Node):
+            return
+        k = n.kind
+        if k == 'label':
+            self.label_paths[n.val] = tuple(path)
+        if k in ('block', 'for', 'stmtexpr'):
+            path = path + [id(n)]
+        for ch in (n.a, n.b, n.c, n.d):
+            if isinstance(ch, Node):
+                self.collect_label_paths(ch, path)
+        if n.lst and k not in ('call', 'switch'):
+            for ch in n.lst:
+                if isinstance(ch, Node):
+                    self.collect_label_paths(ch, path)
+        if k == 'call' and n.lst:
+            for ch in n.lst:
+                self.collect_label_paths(ch, path)
+        if k == 'switch':
+            pass
 
     def emit_cleanups(self, cl):
         for (o, fn) in reversed(cl):
@@ -1090,8 +1117,13 @@ class CodeGen:
 
     def s_for(self, n):
         self.cleanups.append([])
+        self.block_path.append(id(n))
         if n.a is not None:
-            self.gen_stmt(n.a)
+            if n.a.kind == 'block':
+                for st in n.a.lst:
+                    self.gen_stmt(st)
+            else:
+                self.gen_stmt(n.a)
         top = self.new_label()
         end = self.new_label()
         cont = self.new_label()
@@ -1114,6 +1146,7 @@ class CodeGen:
         else:
             self.branch(top)
         self.bind(end)
+        self.block_path.pop()
         cl = self.cleanups.pop()
         self.emit_cleanups(cl)
 
@@ -1142,6 +1175,14 @@ class CodeGen:
         return l
 
     def s_goto(self, n):
+        if self.label_paths:
+            tgt = self.label_paths.get(n.val, ())
+            cur = self.block_path
+            k = 0
+            while k < len(cur) and k < len(tgt) and cur[k] == tgt[k]:
+                k += 1
+            for i in range(len(cur) - 1, k - 1, -1):
+                self.emit_cleanups(self.cleanups[i + 1])
         self.branch(self.user_label(n.val))
 
     def s_label(self, n):
@@ -1171,12 +1212,16 @@ class CodeGen:
                 self.e(A.mov_reg(0, r, ty.size == 8))
         if any(self.cleanups):
             # preserve return value registers around cleanups
-            self.e(A.mov_reg(S3, 0))
-            self.e(A.fmov(FS1, 0, True))
-            saved_ni = self.ni
+            slot = self.alloc_slot(48, 16)
+            self.add_imm(S0, FP, slot)
+            self.e(A.stp(0, 1, S0, 0))
+            self.e(A.stp(0, 1, S0, 16, 'off', fp=True))
+            self.e(A.stp(2, 3, S0, 32, 'off', fp=True))
             self.run_cleanups_to(0)
-            self.e(A.mov_reg(0, S3))
-            self.e(A.fmov(0, FS1, True))
+            self.add_imm(S0, FP, slot)
+            self.e(A.ldp(0, 1, S0, 0))
+            self.e(A.ldp(0, 1, S0, 16, 'off', fp=True))
+            self.e(A.ldp(2, 3, S0, 32, 'off', fp=True))
         self.branch(self.ret_label)
 
     def return_struct(self, r, ty):
@@ -2106,6 +2151,7 @@ class CodeGen:
         stmts = n.lst
         ty = n.ty
         self.cleanups.append([])
+        self.block_path.append(id(n))
         vla = any(s.kind == 'vla_alloc' for s in stmts)
         for i, s in enumerate(stmts):
             if i == len(stmts) - 1 and ty.kind != VOID:
@@ -2117,6 +2163,7 @@ class CodeGen:
                     self.gen_expr(s.a.a)
                     break
             self.gen_stmt(s)
+        self.block_path.pop()
         cl = self.cleanups.pop()
         if cl:
             saved = self.spill_live(self.ni, self.nf) if False else None
