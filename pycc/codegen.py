@@ -158,10 +158,21 @@ class CodeGen:
                 sec.data += bytes(8)
                 sec.relocs.append((off, ARM64_RELOC_UNSIGNED, fn.asm_name, 0, 3, 0))
             if fn.destructor:
-                sec = self.obj.section('__DATA', '__mod_term_func', S_MOD_TERM_FUNC_POINTERS, 3)
+                # register with atexit() from a generated constructor
+                text = self.obj.text
+                base = text.align_to(4)
+                stub = 'ltmp_dtor_%s' % fn.asm_name
+                text.relocs.append((base, ARM64_RELOC_PAGE21, fn.asm_name, 1, 2, 0))
+                text.relocs.append((base + 4, ARM64_RELOC_PAGEOFF12, fn.asm_name, 0, 2, 0))
+                text.relocs.append((base + 8, ARM64_RELOC_BRANCH26, '_atexit', 1, 2, 0))
+                self.obj.sym('_atexit')
+                for w in (A.adrp(0), A.add_imm(0, 0, 0), A.b(0)):
+                    text.data += _struct.pack('<I', w)
+                self.obj.define(stub, text, base, external=False)
+                sec = self.obj.section('__DATA', '__mod_init_func', S_MOD_INIT_FUNC_POINTERS, 3)
                 off = sec.align_to(8)
                 sec.data += bytes(8)
-                sec.relocs.append((off, ARM64_RELOC_UNSIGNED, fn.asm_name, 0, 3, 0))
+                sec.relocs.append((off, ARM64_RELOC_UNSIGNED, stub, 0, 3, 0))
         # undefined references: mark weak refs
         for o in p.globals:
             if o.weak and not self.is_defined_here(o):
@@ -264,16 +275,9 @@ class CodeGen:
         return s
 
     def label_sym(self, tgt):
-        # ('label', name) in current/any function: resolved when the function is emitted
         name = tgt[1]
         fn = tgt[2] if len(tgt) > 2 else None
-        key = name
-        s = self.label_syms.get(key)
-        if s is None:
-            self.anon += 1
-            s = 'ltmp_lbl_%d' % self.anon
-            self.label_syms[key] = s
-        return s
+        return 'ltmp_%s_%s' % (fn.asm_name if fn is not None else '', name)
 
     # ------------------------------------------------------------------
     # low level emission helpers
@@ -478,6 +482,9 @@ class CodeGen:
         self.user_labels = {}
         self.alloca_fixups = []
         self.cleanups = [[]]
+        self.vla_stack = []
+        self.base_sp_fixups = []
+        self.vla_restore = fn.has_vla and not fn.calls_alloca
         self.ret_label = self.new_label()
         self.struct_ret_slot = None
         self.va_off = 0
@@ -552,6 +559,10 @@ class CodeGen:
             elif kind == 'adr':
                 off &= 0x1fffff
                 code[p2] = (w & 0x9f00001f) | ((off & 3) << 29) | ((off >> 2) << 5)
+        for p_ in self.base_sp_fixups:
+            p2 = p_ + plen
+            code[p2] = A.sub_imm(SP, FP, (total + 16 - 16) >> 12, True, 1)
+            code[p2 + 1] = A.sub_imm(SP, SP, (total) & 0xfff, True)
         for p_ in self.alloca_fixups:
             p2 = p_ + plen
             if outgoing > 4095:
@@ -581,6 +592,9 @@ class CodeGen:
                         private_extern=(fn.visibility == 'hidden' and kind == 'global'))
         for (off, typ, sym, pcrel, length, addend) in fc.relocs:
             text.relocs.append((base + off + plen * 4, typ, sym, pcrel, length, addend))
+        if fn.labels and fn.labels.get('__addr_taken__'):
+            for name, lbl in self.user_labels.items():
+                fc.label_syms[name] = (lbl, 'ltmp_%s_%s' % (fn.asm_name, name))
         for name, (lbl, symname) in fc.label_syms.items():
             if labels[lbl] is not None:
                 self.obj.define(symname, text, base + labels[lbl] * 4, external=False)
@@ -591,7 +605,7 @@ class CodeGen:
         # regs saved at [x29 + base + 8*i]
         if not regs:
             return
-        if base < -512:
+        if base < -512 + 8 * len(regs):
             self.sub_imm(S0, FP, -base)
             rb, off = S0, 0
         else:
@@ -603,13 +617,13 @@ class CodeGen:
                 self.e(A.stp(r, regs[i + 1][1], rb, off + 8 * i, 'off', fp=(k == 'd')))
                 i += 2
             else:
-                self.e(A.ldst_unscaled('strx' if k == 'x' else 'strd', r, rb, off + 8 * i) if -256 <= off + 8 * i < 256 else A.ldst_uimm('strx' if k == 'x' else 'strd', r, rb, off + 8 * i))
+                self.ldst('strx' if k == 'x' else 'strd', r, rb, off + 8 * i)
                 i += 1
 
     def emit_restore(self, regs, base):
         if not regs:
             return
-        if base < -512:
+        if base < -512 + 8 * len(regs):
             self.sub_imm(S0, FP, -base)
             rb, off = S0, 0
         else:
@@ -621,7 +635,7 @@ class CodeGen:
                 self.e(A.ldp(r, regs[i + 1][1], rb, off + 8 * i, 'off', fp=(k == 'd')))
                 i += 2
             else:
-                self.e(A.ldst_unscaled('ldrx' if k == 'x' else 'ldrd', r, rb, off + 8 * i) if -256 <= off + 8 * i < 256 else A.ldst_uimm('ldrx' if k == 'x' else 'ldrd', r, rb, off + 8 * i))
+                self.ldst('ldrx' if k == 'x' else 'ldrd', r, rb, off + 8 * i)
                 i += 1
 
     # ------------------------------------------------------------------
@@ -962,6 +976,7 @@ class CodeGen:
     def s_block(self, n):
         vla = any(s.kind == 'vla_alloc' for s in n.lst)
         slot = None
+        vdepth = len(self.vla_stack)
         if vla:
             slot = self.alloc_slot(8, 8)
             self.e(A.mov_sp(S0, SP))
@@ -974,6 +989,18 @@ class CodeGen:
         if vla:
             self.ldst('ldrx', S0, FP, slot)
             self.e(A.mov_sp(SP, S0))
+        del self.vla_stack[vdepth:]
+
+    def bind_jump_target(self, l):
+        self.bind(l)
+        if self.vla_restore:
+            if self.vla_stack:
+                self.ldst('ldrx', S0, FP, self.vla_stack[-1])
+                self.e(A.mov_sp(SP, S0))
+            else:
+                self.base_sp_fixups.append(self.pos())
+                self.e(A.NOP)
+                self.e(A.NOP)
 
     def emit_cleanups(self, cl):
         for (o, fn) in reversed(cl):
@@ -1013,6 +1040,11 @@ class CodeGen:
         self.e(A.add_imm(r, SP, 0))
         self.ldst('strx', r, FP, o.offset)
         self.ipop()
+        if self.vla_restore:
+            spslot = self.alloc_slot(8, 8)
+            self.e(A.mov_sp(S0, SP))
+            self.ldst('strx', S0, FP, spslot)
+            self.vla_stack.append(spslot)
 
     def s_if(self, n):
         els = self.new_label()
@@ -1032,13 +1064,13 @@ class CodeGen:
         end = self.new_label()
         cont = self.new_label()
         self.branch(cont)
-        self.bind(top)
+        self.bind_jump_target(top)
         self.break_labels.append((end, len(self.cleanups)))
         self.cont_labels.append((cont, len(self.cleanups)))
         self.gen_stmt(n.b)
         self.break_labels.pop()
         self.cont_labels.pop()
-        self.bind(cont)
+        self.bind_jump_target(cont)
         self.gen_cond(n.a, top, True)
         self.bind(end)
 
@@ -1046,13 +1078,13 @@ class CodeGen:
         top = self.new_label()
         end = self.new_label()
         cont = self.new_label()
-        self.bind(top)
+        self.bind_jump_target(top)
         self.break_labels.append((end, len(self.cleanups)))
         self.cont_labels.append((cont, len(self.cleanups)))
         self.gen_stmt(n.b)
         self.break_labels.pop()
         self.cont_labels.pop()
-        self.bind(cont)
+        self.bind_jump_target(cont)
         self.gen_cond(n.a, top, True)
         self.bind(end)
 
@@ -1066,13 +1098,13 @@ class CodeGen:
         cond = self.new_label()
         if n.b is not None:
             self.branch(cond)
-        self.bind(top)
+        self.bind_jump_target(top)
         self.break_labels.append((end, len(self.cleanups)))
         self.cont_labels.append((cont, len(self.cleanups)))
         self.gen_stmt(n.d)
         self.break_labels.pop()
         self.cont_labels.pop()
-        self.bind(cont)
+        self.bind_jump_target(cont)
         if n.c is not None:
             self.gen_expr(n.c)
             self.pop_val(n.c.ty)
@@ -1113,7 +1145,7 @@ class CodeGen:
         self.branch(self.user_label(n.val))
 
     def s_label(self, n):
-        self.bind(self.user_label(n.val))
+        self.bind_jump_target(self.user_label(n.val))
         self.gen_stmt(n.a)
 
     def s_goto_ind(self, n):
@@ -1560,6 +1592,15 @@ class CodeGen:
 
     def load_bitfield(self, rd, a, m, ty):
         cs = m.csize
+        if cs == 9:
+            self.ldst('ldrx', S0, a, m.offset)
+            self.ldst('ldrb', S1, a, m.offset + 8)
+            self.e(A.extr(rd, S1, S0, m.bit_offset))
+            if ty.unsigned:
+                self.e(A.ubfx(rd, rd, 0, m.bit_width, True))
+            else:
+                self.e(A.sbfx(rd, rd, 0, m.bit_width, True))
+            return
         op = {1: 'ldrb', 2: 'ldrh', 4: 'ldrw', 8: 'ldrx'}[cs]
         self.ldst(op, rd, a, m.offset)
         x = cs == 8 or ty.size == 8
@@ -1573,6 +1614,21 @@ class CodeGen:
     def store_bitfield(self, v, a, m, ty):
         """Store value in v into bitfield at [a]; leaves normalized value in v."""
         cs = m.csize
+        if cs == 9:
+            bo = m.bit_offset
+            lo_w = 64 - bo
+            self.ldst('ldrx', S0, a, m.offset)
+            self.e(A.bfi(S0, v, bo, lo_w, True))
+            self.ldst('strx', S0, a, m.offset)
+            self.ldst('ldrb', S0, a, m.offset + 8)
+            self.e(A.lsr_imm(S1, v, lo_w, True))
+            self.e(A.bfi(S0, S1, 0, m.bit_width - lo_w, True))
+            self.ldst('strb', S0, a, m.offset + 8)
+            if ty.unsigned:
+                self.e(A.ubfx(v, v, 0, m.bit_width, True))
+            else:
+                self.e(A.sbfx(v, v, 0, m.bit_width, True))
+            return
         lop = {1: 'ldrb', 2: 'ldrh', 4: 'ldrw', 8: 'ldrx'}[cs]
         sop = {1: 'strb', 2: 'strh', 4: 'strw', 8: 'strx'}[cs]
         x = cs == 8
@@ -2223,7 +2279,7 @@ class CodeGen:
                 slot = self.alloc_slot((a.ty.size + 15) // 16 * 16, max(16, a.ty.align))
                 self.add_imm(S3, FP, slot)
                 self.copy_mem(S3, reg, a.ty.size)
-                self.e(A.mov_reg(reg, S3))
+                self.add_imm(reg, FP, slot)
         for (kind, reg), pl, a in zip(locs, plans, args):
             k = pl.kind
             if k == 'stack':

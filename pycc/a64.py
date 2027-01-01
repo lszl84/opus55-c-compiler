@@ -619,3 +619,7 @@ def eor_imm(rd, rn, enc, x=True):
 def ands_imm(rd, rn, enc, x=True):
     n, immr, imms = enc
     return (0xF2000000 if x else 0x72000000) | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd
+
+
+def extr(rd, rn, rm, lsb):
+    return 0x93C00000 | (rm << 16) | (lsb << 10) | (rn << 5) | rd

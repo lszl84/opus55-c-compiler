@@ -372,7 +372,6 @@ class Preprocessor:
             if t.kind == EOF:
                 self.error(t, 'internal: EOF in argument expansion')
             out.append(t)
-        stack.pop()
         return out
 
     def stringize(self, toks, hashtok):
@@ -925,6 +924,8 @@ class Preprocessor:
             return (fname, -1) if os.path.isfile(fname) else None
         cur = self.frames[-1] if self.frames else None
         alldirs = self.quote_dirs + self.bracket_dirs
+        if next_ and cur is not None and cur.dir_index < 0 and len(self.frames) <= 1 + (1 if self.frames[0].path.startswith('<') else 0):
+            next_ = False   # #include_next in the primary source file acts like #include
         if next_ and cur is not None:
             start = cur.dir_index + 1
             if cur.dir_index < 0:
@@ -1050,7 +1051,6 @@ class Preprocessor:
                 toks.append(x)
         finally:
             self.in_if = False
-        stack.pop()
         if not toks:
             self.error(t, '#if with no expression')
         ev = IfEval(toks, self, t)

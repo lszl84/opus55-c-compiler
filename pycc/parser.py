@@ -126,7 +126,7 @@ def f32(v):
 def is_null_const(n):
     while n.kind == 'cast' and (n.ty.kind == PTR and n.ty.base.kind == VOID or n.ty.is_integer()):
         n = n.a
-    return n.kind == 'num' and n.ty.is_integer() and n.val == 0
+    return n.kind == 'num' and (n.ty.is_integer() or (n.ty.kind == PTR and n.ty.base.kind == VOID and not n.ty.base.const and not n.ty.base.volatile)) and n.val == 0
 
 
 LIBC_BUILTINS = {
@@ -200,6 +200,8 @@ class Parser:
         self.implicit_int_ok = opts.get('std_version', 201710) < 199901 or opts.get('gnu89', False)
         self.warn_enabled = not opts.get('no_warnings', False)
         self.in_sizeof = 0
+        self.static_init = 0
+        self.init_pre = []
         self.vla_stmts = None
         # filter pragmas out of the token stream, remember their positions
         clean = []
@@ -476,6 +478,7 @@ class Parser:
             1 << 0, 1 << 2, 1 << 4, 1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 14, 1 << 16, 1 << 17, 1 << 18, 1 << 20)
         counter = 0
         ty = None
+        type_align = 0
         const = volatile = restrict = atomic = False
         is_complex = False
         toks = self.toks
@@ -550,8 +553,8 @@ class Parser:
                     attr.attrs.extend(al)
                 else:
                     for a in al:
-                        if a[0] == 'aligned' and ty is not None and counter == 0:
-                            pass
+                        if a[0] == 'aligned':
+                            type_align = max(type_align, a[1] if a[1] else 16)
                 continue
             if s == '_Atomic':
                 self.next()
@@ -611,7 +614,7 @@ class Parser:
                         pass
                 self.expect(')')
                 if s in ('typeof_unqual', '__typeof_unqual__'):
-                    ty = ty.unqual()
+                    ty = self.unqual_deep(ty)
                 counter += OTHER_
                 continue
             if s == '__auto_type':
@@ -738,6 +741,9 @@ class Parser:
             return 'auto'
         if const or volatile or restrict or atomic:
             ty = ty.qualified(const, volatile, restrict, atomic)
+        if type_align:
+            ty = ty.copy()
+            ty.align = type_align
         return ty
 
     def is_declspec_start(self):
@@ -792,6 +798,7 @@ class Parser:
         """Parse a (possibly abstract) declarator.
         Returns (build, name_tok, attrs) where build(base_type) -> final type."""
         attrs = []
+        self.attributes(attrs)
         ptrs = self.pointers(attrs)
         self.attributes(attrs)
         inner = None
@@ -1162,23 +1169,22 @@ class Parser:
                 if is_union:
                     bit = 0
                 if w == 0:
-                    # zero-width: align to next unit of the declared type
+                    # zero-width: align to the declared type's natural alignment (even when packed)
                     a = ty.align * 8
-                    if pack:
-                        a = min(ty.align, pack) * 8
                     bit = (bit + a - 1) // a * a
                     m.offset = bit // 8
                     m.bit_offset = 0
                     m.csize = 0
                     continue
+                if explicit_align:
+                    ea = min(m.align, pack) if pack else m.align
+                    a = ea * 8
+                    bit = (bit + a - 1) // a * a
+                    max_align = max(max_align, ea)
                 if not (packed or member_packed) and not pack:
                     # must not straddle a unit of its type's alignment
                     if (bit // tbits) != ((bit + w - 1) // tbits):
                         bit = (bit + tbits - 1) // tbits * tbits
-                elif pack and not (packed or member_packed):
-                    ua = min(ty.align, pack) * 8
-                    if (bit // tbits) != ((bit + w - 1) // tbits):
-                        bit = (bit + ua - 1) // ua * ua
                 start = bit
                 end = bit + w  # exclusive
                 sb = start // 8
@@ -1202,7 +1208,7 @@ class Parser:
                     # fall back: widen container
                     m.csize = 8
                     if m.bit_offset + w > 64:
-                        self.error('unsupported bit-field layout')
+                        m.csize = 9   # spans 9 bytes: split access
                 if m.name is not None or True:
                     if m.name is not None and not (packed or member_packed):
                         max_align = max(max_align, min(ty.align, pack) if pack else ty.align)
@@ -1526,7 +1532,10 @@ class Parser:
         if attr.noreturn:
             o.noreturn = True
         # make visible in current scope
-        self.scopes[-1].vars[nm] = o
+        if is_def:
+            self.scopes[0].vars[nm] = o
+        else:
+            self.scopes[-1].vars[nm] = o
         if len(self.scopes) > 1 and existing is None:
             pass
         return o
@@ -1599,7 +1608,11 @@ class Parser:
         return o
 
     def parse_global_initializer(self, o):
-        it = self.initializer(o.ty)
+        self.static_init += 1
+        try:
+            it = self.initializer(o.ty)
+        finally:
+            self.static_init -= 1
         if o.ty.kind == ARRAY and o.ty.len is None:
             o.ty = array_of(o.ty.base, len(it.kids))
             it.ty = o.ty
@@ -1629,8 +1642,12 @@ class Parser:
     # function definitions
     def func_def(self, ty, name, attr, attrs, asm_name):
         kr = ty.attrs.get('kr') if isinstance(ty.attrs, dict) else None
+        self.push_scope()
+        kr_scope = self.scopes[-1]
         if kr is not None:
-            ty = self.kr_params(ty, kr)
+            prev = self.gmap.get(name.text)
+            proto = prev.ty if (prev is not None and prev.is_func and not prev.ty.oldstyle) else None
+            ty = self.kr_params(ty, kr, proto)
         o = self.declare_func(ty, name, attr, attrs, asm_name, is_def=True)
         if o.is_def:
             self.error("redefinition of '%s'" % name.text, name)
@@ -1644,7 +1661,6 @@ class Parser:
         o.locals = []
         o.labels = {}
         self.fn_locals = o.locals
-        self.push_scope()
         params = []
         for po in ty.pobjs or []:
             if po.name is None:
@@ -1675,7 +1691,7 @@ class Parser:
         self.fn_locals = None
         self.check_labels(o, body)
 
-    def kr_params(self, ty, names):
+    def kr_params(self, ty, names, proto=None):
         # parse K&R parameter declarations until '{'
         decls = {}
         while not self.is_('{'):
@@ -1702,13 +1718,15 @@ class Parser:
             o.is_param = True
             o.tok = n
             # default argument promotions for the calling convention
-            if t.kind == FLOAT:
+            if proto is not None:
+                pass
+            elif t.kind == FLOAT:
                 o.packed_param = ty_double
             elif t.is_integer() and t.size < 4:
                 o.packed_param = ty_int
             params.append((n.text, o.packed_param or t))
             pobjs.append(o)
-        nt = func_type(ty.ret, params, False, True)
+        nt = func_type(ty.ret, params, False, proto is None)
         nt.pobjs = pobjs
         nt.attrs = {'krdef': True}
         return nt
@@ -1960,28 +1978,34 @@ class Parser:
             if s == 'if':
                 self.next()
                 self.expect('(')
+                self.push_scope()
                 c = self.to_cond(self.expr())
                 self.expect(')')
-                then = self.stmt()
+                then = self.sub_stmt()
                 els = None
                 if self.accept('else'):
-                    els = self.stmt()
+                    els = self.sub_stmt()
+                self.pop_scope()
                 return Node('if', a=c, b=then, c=els, tok=t)
             if s == 'while':
                 self.next()
                 self.expect('(')
+                self.push_scope()
                 c = self.to_cond(self.expr())
                 self.expect(')')
-                body = self.stmt()
+                body = self.sub_stmt()
+                self.pop_scope()
                 return Node('while', a=c, b=body, tok=t)
             if s == 'do':
                 self.next()
-                body = self.stmt()
+                self.push_scope()
+                body = self.sub_stmt()
                 self.expect('while')
                 self.expect('(')
                 c = self.to_cond(self.expr())
                 self.expect(')')
                 self.expect(';')
+                self.pop_scope()
                 return Node('do', a=c, b=body, tok=t)
             if s == 'for':
                 self.next()
@@ -2001,12 +2025,13 @@ class Parser:
                 if not self.is_(')'):
                     inc = self.expr()
                 self.expect(')')
-                body = self.stmt()
+                body = self.sub_stmt()
                 self.pop_scope()
                 return Node('for', a=init, b=cond, c=inc, d=body, tok=t)
             if s == 'switch':
                 self.next()
                 self.expect('(')
+                self.push_scope()
                 c = self.expr()
                 if not c.ty.is_integer():
                     self.error('statement requires expression of integer type', t)
@@ -2014,8 +2039,9 @@ class Parser:
                 self.expect(')')
                 sw = Node('switch', a=c, lst=[], val=None, tok=t)
                 self.switches.append(sw)
-                sw.b = self.stmt()
+                sw.b = self.sub_stmt()
                 self.switches.pop()
+                self.pop_scope()
                 return sw
             if s == 'case':
                 self.next()
@@ -2115,6 +2141,13 @@ class Parser:
         self.expect(';')
         return Node('expr', a=e, tok=t)
 
+    def sub_stmt(self):
+        self.push_scope()
+        try:
+            return self.stmt()
+        finally:
+            self.pop_scope()
+
     def resolve_label(self, name):
         for s in reversed(self.scopes):
             if s.labels and name in s.labels:
@@ -2176,19 +2209,21 @@ class Parser:
     # initializers
     def initializer(self, ty):
         it = Init(ty, ty.kind == ARRAY and ty.len is None)
-        self.initializer2(it)
+        self.init_one(it, None)
+        if it.ty.kind == ARRAY and (it.is_flex or ty.len is None) and it.kids is not None:
+            it.ty = array_of(ty.base, len(it.kids))
         return it
 
-    def initializer2(self, it):
+    def is_char_array(self, ty):
+        return ty.kind == ARRAY and ty.base.is_integer() and ty.base.size <= 4
+
+    def init_one(self, it, expr):
+        """Initialize 'it' from the next initializer (or the pre-parsed expr)."""
         ty = it.ty
         t = self.toks[self.pos]
-        if ty.kind == ARRAY:
-            if ty.base.is_integer() and ty.base.size <= 4:
-                # string literal initialization (possibly braced)
-                if t.kind == STR:
-                    self.string_init(it)
-                    return
-                if t.text == '{' and t.kind == PUNCT and self.toks[self.pos + 1].kind == STR:
+        if expr is None:
+            if t.kind == PUNCT and t.text == '{':
+                if self.is_char_array(ty) and self.toks[self.pos + 1].kind == STR:
                     j = self.pos + 1
                     while self.toks[j].kind == STR:
                         j += 1
@@ -2198,40 +2233,325 @@ class Parser:
                         self.accept(',')
                         self.expect('}')
                         return
-            if t.kind == PUNCT and t.text == '{':
-                self.array_init1(it)
-            else:
-                # could be an array-typed expression (e.g. compound literal) in GNU mode
-                self.array_init2(it, 0)
-            return
-        if ty.kind in (STRUCT, UNION):
-            if t.kind == PUNCT and t.text == '{':
-                self.struct_init1(it)
+                if ty.kind in (ARRAY, STRUCT, UNION):
+                    self.init_list(it)
+                    return
+                # braces around scalar
+                self.next()
+                if self.is_('}'):
+                    self.next()
+                    return
+                self.init_one(it, None)
+                while self.accept(','):
+                    if self.is_('}'):
+                        break
+                    self.warn('excess elements in scalar initializer')
+                    self.init_one(Init(ty), None)
+                self.expect('}')
                 return
-            save = self.pos
-            e = self.assign()
-            if e.ty.kind in (STRUCT, UNION):
+            if t.kind == STR and self.is_char_array(ty):
+                self.string_init(it)
+                return
+            expr = self.assign()
+        if ty.kind in (STRUCT, UNION):
+            e = self.rvalue(expr)
+            if e.ty.kind in (STRUCT, UNION) and e.ty.rec is ty.rec:
                 it.expr = e
                 return
-            self.pos = save
-            self.struct_init2(it, 0)
+            # brace elision: initialize the first member
+            self.elide_into(it, expr)
             return
-        if t.kind == PUNCT and t.text == '{':
-            self.next()
-            if self.is_('}'):
-                # empty braces: zero initialization
-                self.next()
+        if ty.kind == ARRAY:
+            if expr.ty.kind == ARRAY and expr.kind == 'var' and expr.val.is_string and self.is_char_array(ty):
+                # string literal passed through (already parsed)
+                data = expr.val.init.data
+                es = ty.base.size
+                n = len(data) // es
+                if it.is_flex or ty.len is None:
+                    it.kids = [None] * n
+                cnt = min(len(it.kids), n)
+                for i in range(cnt):
+                    k = Init(ty.base)
+                    k.expr = Node('num', ty.base, val=wrap_int(int.from_bytes(data[i * es:(i + 1) * es], 'little'), ty.base))
+                    it.kids[i] = k
                 return
-            self.initializer2(it)
-            while self.accept(','):
+            if expr.ty.kind == ARRAY and is_compatible(expr.ty.base, ty.base, quals=False) and expr.kind in ('complit', 'var', 'member', 'deref'):
+                it.expr = expr
+                return
+            self.elide_into(it, expr)
+            return
+        it.expr = expr
+
+    def elide_into(self, it, expr):
+        """Brace elision: 'it' is an aggregate initialized without braces; consume
+        initializers for its subobjects starting with the already parsed expr."""
+        path = self.next_pos(it, [])
+        if path is None:
+            return
+        self.init_at(path, expr)
+        # continue with following initializers that belong to this aggregate
+        while self.is_(',') and not (self.is_at(1, '}') or self.is_at(1, '.') or self.is_at(1, '[')):
+            npath = self.next_pos(it, path)
+            if npath is None:
+                return
+            self.next()
+            path = npath
+            self.init_at(path, None)
+
+    def kid(self, parent, idx):
+        k = parent.kids[idx]
+        if k is None:
+            pty = parent.ty
+            if pty.kind == ARRAY:
+                k = Init(pty.base)
+            else:
+                m = pty.rec.members[idx]
+                flex = (m.ty.kind == ARRAY and m.ty.len == 0 and pty.rec.flexible and idx == len(pty.rec.members) - 1)
+                k = Init(m.ty, flex)
+                if pty.kind == UNION:
+                    parent.mem = m
+            parent.kids[idx] = k
+        return k
+
+    def first_idx(self, it, start):
+        ty = it.ty
+        if ty.kind == ARRAY:
+            if it.is_flex or ty.len is None:
+                while len(it.kids) <= start:
+                    it.kids.append(None)
+                return start
+            return start if start < len(it.kids) else None
+        members = ty.rec.members
+        i = start
+        while i < len(members) and members[i].is_bitfield and members[i].name is None:
+            i += 1
+        if i >= len(members):
+            return None
+        if ty.kind == UNION and start > 0:
+            return None
+        return i
+
+    def next_pos(self, top, path):
+        """Advance the designation path to the next subobject (at the same depth, popping as needed)."""
+        path = [list(p) for p in path]
+        if not path:
+            i = self.first_idx(top, 0)
+            if i is None:
+                return None
+            self.select(top, i)
+            return [[top, i]]
+        while path:
+            parent, idx = path[-1]
+            if parent.ty.kind == UNION:
+                path.pop()
+                continue
+            i = self.first_idx(parent, idx + 1)
+            if i is not None:
+                path[-1][1] = i
+                self.select(parent, i)
+                return path
+            path.pop()
+        return None
+
+    def select(self, parent, idx):
+        if parent.ty.kind == UNION:
+            m = parent.ty.rec.members[idx]
+            if parent.mem is not m:
+                parent.kids = [None] * len(parent.ty.rec.members)
+                parent.mem = m
+
+    def init_at(self, path, expr):
+        """Initialize the subobject designated by path (leaf) from the next initializer.
+        With brace elision, the leaf may be an aggregate: descend (extending path)."""
+        while True:
+            parent, idx = path[-1]
+            k = self.kid(parent, idx)
+            ty = k.ty
+            t = self.toks[self.pos]
+            if expr is None and t.kind == PUNCT and t.text == '{':
+                self.init_one(k, None)
+                return
+            if ty.kind in (STRUCT, UNION, ARRAY):
+                if expr is None:
+                    if t.kind == STR and self.is_char_array(ty):
+                        self.string_init(k)
+                        return
+                    expr = self.assign()
+                e = self.rvalue(expr) if ty.kind != ARRAY else expr
+                if ty.kind in (STRUCT, UNION) and e.ty.kind in (STRUCT, UNION) and e.ty.rec is ty.rec:
+                    k.expr = e
+                    return
+                if ty.kind == ARRAY and self.is_char_array(ty) and expr.kind == 'var' and expr.val.is_string:
+                    self.init_one(k, expr)
+                    return
+                # descend into first subobject
+                i = self.first_idx(k, 0)
+                if i is None:
+                    if ty.kind == ARRAY and ty.len == 0:
+                        # zero-size array: ignore
+                        return
+                    self.error('initializer for empty aggregate')
+                self.select(k, i)
+                path.append([k, i])
+                continue
+            if expr is None:
+                expr = self.assign()
+            k.expr = expr
+            k.kids = None
+            return
+
+    def init_list(self, it):
+        self.expect('{')
+        path = []
+        first = True
+        while True:
+            if self.is_('}'):
+                break
+            if not first:
+                self.expect(',')
                 if self.is_('}'):
                     break
-                # excess elements in scalar initializer: parse and ignore
-                tmp = Init(ty)
-                self.initializer2(tmp)
-            self.expect('}')
+            first = False
+            t = self.toks[self.pos]
+            if (t.text == '[' and t.kind == PUNCT) or (t.text == '.' and t.kind == PUNCT and self.toks[self.pos + 1].kind == ID):
+                self.designated(it)
+                path = self.last_designation
+                continue
+            if self.is_ident() and self.is_at(1, ':') and it.ty.kind in (STRUCT, UNION):
+                nt = self.next()
+                self.next()
+                mp = self.find_member_path(it.ty, nt.text)
+                if mp is None:
+                    self.error("no member named '%s'" % nt.text, nt)
+                path = []
+                cur = it
+                for m in mp:
+                    self.select(cur, m.idx)
+                    path.append([cur, m.idx])
+                    cur = self.kid(cur, m.idx)
+                self.init_at(path, None)
+                continue
+            npath = self.next_pos(it, path)
+            if npath is None:
+                self._skip_excess()
+                continue
+            path = npath
+            self.init_at(path, None)
+        self.expect('}')
+
+    def designated(self, top):
+        """Parse a designation and its initializer."""
+        start = self.pos
+        path = []
+        cur = top
+        ranges = None
+        while True:
+            t = self.toks[self.pos]
+            if t.kind == PUNCT and t.text == '[':
+                if cur.ty.kind != ARRAY:
+                    self.error('array designator used for non-array type', t)
+                self.next()
+                lo = self.eval_int(self.const_expr())
+                hi = lo
+                if self.accept('...'):
+                    hi = self.eval_int(self.const_expr())
+                self.expect(']')
+                if cur.is_flex or cur.ty.len is None:
+                    while len(cur.kids) <= hi:
+                        cur.kids.append(None)
+                if hi >= len(cur.kids) or lo < 0:
+                    self.error('array designator index (%d) exceeds array bounds' % hi, t)
+                if hi != lo and ranges is None:
+                    ranges = (len(path), lo, hi, self.pos)
+                path.append([cur, lo])
+                cur = self.kid(cur, lo)
+                continue
+            if t.kind == PUNCT and t.text == '.' and cur.ty.kind in (STRUCT, UNION):
+                self.next()
+                nt = self.expect_ident()
+                mp = self.find_member_path(cur.ty, nt.text)
+                if mp is None:
+                    self.error("no member named '%s' in '%s'" % (nt.text, type_str(cur.ty)), nt)
+                for m in mp:
+                    self.select(cur, m.idx)
+                    path.append([cur, m.idx])
+                    cur = self.kid(cur, m.idx)
+                continue
+            break
+        self.accept('=')
+        if ranges is None:
+            # the leaf may itself be an aggregate initialized without braces
+            self.init_designated_leaf(path)
+            self.last_designation = path
             return
-        it.expr = self.assign()
+        depth, lo, hi, after = ranges
+        vstart = self.pos
+        base_parent = path[depth][0]
+        if self.pos == after + (1 if self.toks[after].text == '=' else 0) and base_parent.ty.kind == ARRAY \
+                and base_parent.ty.base.is_scalar() and not self.is_('{'):
+            # simple '[a ... b] = expr': evaluate the expression once
+            e = self.assign()
+            if self.cur_fn is not None and not self.static_init:
+                try:
+                    self.eval_reloc(self.rvalue(e))
+                    const = True
+                except NotConst:
+                    const = False
+                if not const:
+                    tmp = self.new_temp(base_parent.ty.base)
+                    tv = Node('var', tmp.ty, val=tmp, tok=e.tok)
+                    self.init_pre.append(Node('expr', a=self.new_assign(tv, e, e.tok, init=True)))
+                    for idx in range(lo, hi + 1):
+                        k = self.kid(base_parent, idx)
+                        k.expr = tv
+                        k.kids = None
+                    self.last_designation = path[:depth] + [[base_parent, hi]]
+                    return
+            for idx in range(lo, hi + 1):
+                k = self.kid(base_parent, idx)
+                k.expr = e
+                k.kids = None
+            self.last_designation = path[:depth] + [[base_parent, hi]]
+            return
+        # re-run the tail of the designator for each index in the range
+        base_parent = path[depth][0]
+        for idx in range(lo, hi + 1):
+            self.pos = after
+            sub = path[:depth] + [[base_parent, idx]]
+            cur = self.kid(base_parent, idx)
+            # re-walk remaining designators
+            while True:
+                t = self.toks[self.pos]
+                if t.kind == PUNCT and t.text == '[':
+                    self.next()
+                    i2 = self.eval_int(self.const_expr())
+                    self.expect(']')
+                    sub.append([cur, i2])
+                    cur = self.kid(cur, i2)
+                    continue
+                if t.kind == PUNCT and t.text == '.':
+                    self.next()
+                    nt = self.expect_ident()
+                    for m in self.find_member_path(cur.ty, nt.text):
+                        self.select(cur, m.idx)
+                        sub.append([cur, m.idx])
+                        cur = self.kid(cur, m.idx)
+                    continue
+                break
+            self.accept('=')
+            self.init_designated_leaf(sub)
+            path = sub
+        self.last_designation = path
+
+    def init_designated_leaf(self, path):
+        parent, idx = path[-1]
+        k = self.kid(parent, idx)
+        if self.is_('{') or k.ty.kind not in (STRUCT, UNION, ARRAY):
+            self.init_one(k, None)
+            return
+        # aggregate leaf without braces: brace elision from its first member, keeping the
+        # cursor inside it so following initializers continue there
+        self.init_at(path, None)
 
     def string_init(self, it):
         t = self.toks[self.pos]
@@ -2257,245 +2577,6 @@ class Parser:
         else:
             self.assign()
 
-    def array_init1(self, it):
-        self.expect('{')
-        ty = it.ty
-        i = 0
-        first = True
-        maxi = 0
-        while not self.accept('}'):
-            if not first:
-                self.expect(',')
-                if self.accept('}'):
-                    break
-            first = False
-            if self.is_('[') or (self.is_('.') ):
-                if self.is_('['):
-                    i = self.array_designation(it)
-                    continue
-            if it.is_flex or ty.len is None:
-                while len(it.kids) <= i:
-                    it.kids.append(None)
-            if i >= len(it.kids):
-                self._skip_excess()
-                i += 1
-                continue
-            if it.kids[i] is None:
-                it.kids[i] = Init(ty.base, False)
-            self.initializer2(it.kids[i])
-            i += 1
-        if it.is_flex or ty.len is None:
-            it.ty = array_of(ty.base, len(it.kids))
-
-    def array_designation(self, it):
-        """Parse '[' idx ']' ... designator chain and initializer. Returns next index."""
-        ty = it.ty
-        self.expect('[')
-        lo = self.eval_int(self.const_expr())
-        hi = lo
-        if self.accept('...'):
-            hi = self.eval_int(self.const_expr())
-        self.expect(']')
-        if it.is_flex or ty.len is None:
-            while len(it.kids) <= hi:
-                it.kids.append(None)
-        if hi >= len(it.kids):
-            self.error('array designator index exceeds array bounds')
-        save = self.pos
-        for idx in range(lo, hi + 1):
-            self.pos = save
-            if it.kids[idx] is None:
-                it.kids[idx] = Init(ty.base)
-            self.designation(it.kids[idx])
-        return hi + 1
-
-    def designation(self, it):
-        """After a designator: more designators or '=' initializer."""
-        if self.is_('['):
-            if it.ty.kind != ARRAY:
-                self.error('array designator on non-array type')
-            self.array_designation_single(it)
-            return
-        if self.is_('.') and it.ty.kind in (STRUCT, UNION):
-            self.next()
-            nt = self.expect_ident()
-            path = self.find_member_path(it.ty, nt.text)
-            if path is None:
-                self.error("no member named '%s'" % nt.text, nt)
-            cur = it
-            for m in path:
-                idx = m.idx
-                if cur.ty.kind == UNION:
-                    if cur.mem is not m:
-                        cur.kids = [None] * len(cur.ty.rec.members)
-                    cur.mem = m
-                if cur.kids[idx] is None:
-                    cur.kids[idx] = Init(m.ty, m.ty.kind == ARRAY and m.ty.len == 0 and cur.ty.rec.flexible and m is cur.ty.rec.members[-1])
-                cur = cur.kids[idx]
-            self.designation(cur)
-            return
-        self.accept('=')
-        self.initializer2(it)
-
-    def array_designation_single(self, it):
-        ty = it.ty
-        self.expect('[')
-        lo = self.eval_int(self.const_expr())
-        hi = lo
-        if self.accept('...'):
-            hi = self.eval_int(self.const_expr())
-        self.expect(']')
-        if it.is_flex or ty.len is None:
-            while len(it.kids) <= hi:
-                it.kids.append(None)
-        save = self.pos
-        for idx in range(lo, hi + 1):
-            self.pos = save
-            if it.kids[idx] is None:
-                it.kids[idx] = Init(ty.base)
-            self.designation(it.kids[idx])
-
-    def array_init2(self, it, start):
-        """Brace-elided array initializer; returns when the array is full."""
-        ty = it.ty
-        i = start
-        first = True
-        while True:
-            if self.is_('}'):
-                break
-            if not first:
-                if not self.is_(','):
-                    break
-                # don't consume the comma if it's followed by a designator of the outer level
-                if self.is_at(1, '.') or self.is_at(1, '['):
-                    break
-                if self.is_at(1, '}'):
-                    break
-                self.next()
-            if not (it.is_flex or ty.len is None) and i >= len(it.kids):
-                # leave the comma for the outer level
-                if not first:
-                    self.pos -= 1
-                break
-            first = False
-            if it.is_flex or ty.len is None:
-                while len(it.kids) <= i:
-                    it.kids.append(None)
-            if it.kids[i] is None:
-                it.kids[i] = Init(ty.base)
-            self.initializer2(it.kids[i])
-            i += 1
-            if not (it.is_flex or ty.len is None) and i >= len(it.kids):
-                break
-        if it.is_flex or ty.len is None:
-            it.ty = array_of(ty.base, len(it.kids))
-
-    def struct_init1(self, it):
-        self.expect('{')
-        ty = it.ty
-        members = ty.rec.members
-        i = 0
-        first = True
-        is_union = ty.kind == UNION
-        while not self.accept('}'):
-            if not first:
-                self.expect(',')
-                if self.accept('}'):
-                    break
-            first = False
-            if self.is_('.') and self.toks[self.pos + 1].kind == ID:
-                self.next()
-                nt = self.expect_ident()
-                path = self.find_member_path(ty, nt.text)
-                if path is None:
-                    self.error("no member named '%s'" % nt.text, nt)
-                cur = it
-                for m in path:
-                    if cur.ty.kind == UNION:
-                        if cur.mem is not m:
-                            cur.kids = [None] * len(cur.ty.rec.members)
-                        cur.mem = m
-                    if cur.kids[m.idx] is None:
-                        cur.kids[m.idx] = Init(m.ty, m.ty.kind == ARRAY and m.ty.len == 0 and m is cur.ty.rec.members[-1] and cur.ty.rec.flexible)
-                    last = cur
-                    cur = cur.kids[m.idx]
-                self.designation(cur)
-                i = path[0].idx + 1
-                if len(path) > 1:
-                    # continue initializing subsequent members of the innermost aggregate (brace elision)
-                    inner = it
-                    for m in path[:-1]:
-                        inner = inner.kids[m.idx]
-                    j = path[-1].idx + 1
-                    if inner.ty.kind == STRUCT and j < len(inner.ty.rec.members) and self.is_(',') and not (self.is_at(1, '.') or self.is_at(1, '}') or self.is_at(1, '[')):
-                        self.next()
-                        self.struct_init2(inner, j)
-                if is_union:
-                    i = len(members)
-                continue
-            if self.is_('[') and False:
-                pass
-            if self.is_ident() and self.is_at(1, ':') and self.toks[self.pos + 2].text != ':':
-                # old GNU designator 'field: value'
-                nt = self.next()
-                self.next()
-                path = self.find_member_path(ty, nt.text)
-                if path is None:
-                    self.error("no member named '%s'" % nt.text, nt)
-                m = path[0]
-                if it.kids[m.idx] is None:
-                    it.kids[m.idx] = Init(m.ty)
-                self.initializer2(it.kids[m.idx])
-                i = m.idx + 1
-                continue
-            # skip unnamed bitfields
-            while i < len(members) and members[i].is_bitfield and members[i].name is None:
-                i += 1
-            if i >= len(members):
-                self._skip_excess()
-                continue
-            m = members[i]
-            if is_union:
-                it.mem = m
-            if it.kids[i] is None:
-                it.kids[i] = Init(m.ty, m.ty.kind == ARRAY and m.ty.len == 0 and i == len(members) - 1 and ty.rec.flexible)
-            self.initializer2(it.kids[i])
-            i += 1
-            if is_union:
-                i = len(members)
-
-    def struct_init2(self, it, start):
-        """Brace-elided struct initializer."""
-        ty = it.ty
-        members = ty.rec.members
-        i = start
-        first = True
-        is_union = ty.kind == UNION
-        while i < len(members):
-            if self.is_('}'):
-                break
-            if not first:
-                if not self.is_(','):
-                    break
-                if self.is_at(1, '.') or self.is_at(1, '[') or self.is_at(1, '}'):
-                    break
-                self.next()
-            first = False
-            while i < len(members) and members[i].is_bitfield and members[i].name is None:
-                i += 1
-            if i >= len(members):
-                self.pos -= 1
-                break
-            m = members[i]
-            if is_union:
-                it.mem = m
-            if it.kids[i] is None:
-                it.kids[i] = Init(m.ty)
-            self.initializer2(it.kids[i])
-            i += 1
-            if is_union:
-                break
-
     def find_member_path(self, ty, name):
         for m in ty.rec.members:
             if m.name == name:
@@ -2507,7 +2588,18 @@ class Parser:
         return None
 
     def local_initializer(self, o, tok):
-        it = self.initializer(o.ty)
+        save_pre = self.init_pre
+        self.init_pre = []
+        try:
+            it = self.initializer(o.ty)
+            pre = self.init_pre
+        finally:
+            self.init_pre = save_pre
+        if pre:
+            return pre + self._local_init2(o, tok, it)
+        return self._local_init2(o, tok, it)
+
+    def _local_init2(self, o, tok, it):
         if o.ty.kind == ARRAY and o.ty.len is None:
             o.ty = it.ty if it.ty.len is not None else array_of(o.ty.base, len(it.kids))
         stmts = []
@@ -2889,7 +2981,7 @@ class Parser:
         if k == 'comma':
             return self.eval_reloc(e.b)
         if k == 'labeladdr':
-            return ('label', e.val), 0
+            return ('label', e.val, self.cur_fn), 0
         return None, self.eval_const(e)
 
     def eval_addr(self, e):
@@ -3268,6 +3360,34 @@ class Parser:
             return self.make_cond(c, then, els, tok)
         return c
 
+    def unqual_deep(self, t):
+        if t.kind == ARRAY:
+            b = self.unqual_deep(t.base)
+            if b is t.base:
+                return t.unqual()
+            n = t.copy()
+            n.base = b
+            n.const = n.volatile = n.restrict = n.atomic = False
+            return n
+        return t.unqual()
+
+    def composite(self, a, b):
+        if a.kind == ARRAY and b.kind == ARRAY:
+            base = self.composite(a.base, b.base)
+            if a.len is not None and a.vla_len is None:
+                n = a.len
+            else:
+                n = b.len if b.vla_len is None else None
+            t = array_of(base, n)
+            return t.qualified(a.const or b.const, a.volatile or b.volatile)
+        if a.kind == PTR and b.kind == PTR:
+            return pointer_to(self.composite(a.base, b.base)).qualified(a.const or b.const, a.volatile or b.volatile)
+        if a.kind == FUNC and b.kind == FUNC:
+            if a.oldstyle and not b.oldstyle:
+                return b
+            return a
+        return a.unqual().qualified(a.const or b.const, a.volatile or b.volatile) if a.kind not in (STRUCT, UNION) else a
+
     def make_cond(self, c, then, els, tok):
         gnu = then is None
         t1 = c.ty if gnu else then.ty
@@ -3284,18 +3404,19 @@ class Parser:
         elif t1.kind == VOID or t2.kind == VOID:
             rt = ty_void
         elif t1.kind == PTR and t2.kind == PTR:
+            cq = t1.base.const or t2.base.const
+            vq = t1.base.volatile or t2.base.volatile
             if t1.base.kind == VOID and not is_null_const(then if not gnu else c):
-                rt = t1
+                rt = pointer_to(t1.base.qualified(cq, vq))
             elif t2.base.kind == VOID and not is_null_const(els):
-                rt = t2
+                rt = pointer_to(t2.base.qualified(cq, vq))
             elif is_null_const(els):
                 rt = t1
             elif not gnu and is_null_const(then):
                 rt = t2
             else:
-                rt = t1
-                if t2.base.const and not t1.base.const:
-                    rt = t2
+                rt = pointer_to(self.composite(t1.base, t2.base).qualified(
+                    t1.base.const or t2.base.const, t1.base.volatile or t2.base.volatile))
             if not gnu:
                 then = self.cast(then, rt)
             els = self.cast(els, rt)
