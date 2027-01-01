@@ -653,7 +653,19 @@ class Preprocessor:
             stack.append(self.num_tok(t, 0 if arg in KEYWORDS else 1))
             return True
         if name == '__has_embed':
-            stack.append(self.num_tok(t, 0))
+            fname, angled = self.include_name(toks, t)
+            if toks[0].kind == STR:
+                rest = toks[1:]
+            else:
+                j = 0
+                while toks[j].text != '>':
+                    j += 1
+                rest = toks[j + 1:]
+            params = self.embed_params(rest, t)
+            unknown = [p for p in params if p not in ('limit', 'prefix', 'suffix', 'if_empty')]
+            data = self.embed_data(fname, angled, params, t)
+            v = 0 if (data is None or unknown) else (2 if not data else 1)
+            stack.append(self.num_tok(t, v))
             return True
         if name == '__is_target_arch':
             stack.append(self.num_tok(t, 1 if arg in ('arm64', 'aarch64') else 0))
@@ -707,6 +719,8 @@ class Preprocessor:
             self.macros.pop(line[0].text, None)
         elif name in ('include', 'include_next', 'import'):
             self.do_include(t, name)
+        elif name == 'embed':
+            self.do_embed(t)
         elif name == 'if':
             line = self.read_line()
             v = self.eval_if(line, t)
@@ -1009,6 +1023,85 @@ class Preprocessor:
         if g is not None and g in self.macros:
             return
         self.push_file(path, idx, t)
+
+    def embed_params(self, toks, t):
+        """Parse #embed parameters: returns dict name -> token list."""
+        params = {}
+        i = 0
+        while i < len(toks):
+            x = toks[i]
+            if x.kind != ID:
+                self.error(t, 'invalid #embed parameter')
+            name = x.text
+            if i + 1 < len(toks) and toks[i + 1].text == ':' and i + 2 < len(toks) and toks[i + 2].text == ':':
+                name = toks[i + 3].text
+                i += 3
+            name = name.strip('_') if name.startswith('__') else name
+            i += 1
+            arg = []
+            if i < len(toks) and toks[i].text == '(':
+                depth = 0
+                while i < len(toks):
+                    y = toks[i]
+                    if y.text == '(':
+                        depth += 1
+                        if depth == 1:
+                            i += 1
+                            continue
+                    elif y.text == ')':
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            break
+                    arg.append(y)
+                    i += 1
+            params[name] = arg
+        return params
+
+    def embed_data(self, fname, angled, params, t):
+        r = self.find_include(fname, angled)
+        if r is None:
+            return None
+        with open(r[0], 'rb') as f:
+            data = f.read()
+        if 'limit' in params:
+            ex = self.expand_arg(params['limit'])
+            ev = IfEval(ex, self, t)
+            n, _ = ev.expr()
+            data = data[:max(0, n)]
+        if r[0] not in self.dep_set:
+            self.dep_set.add(r[0])
+            self.deps.append(r[0])
+        return data
+
+    def do_embed(self, t):
+        line = self.read_line()
+        fname, angled = self.include_name(line, t)
+        # parameters follow the file name
+        if line[0].kind == STR:
+            rest = line[1:]
+        else:
+            j = 0
+            while line[j].text != '>':
+                j += 1
+            rest = line[j + 1:]
+        params = self.embed_params(rest, t)
+        data = self.embed_data(fname, angled, params, t)
+        if data is None:
+            self.error(t, "'%s' file not found" % fname)
+        out = []
+        if data:
+            out.extend(x.copy() for x in params.get('prefix', []))
+            for k, b in enumerate(data):
+                if k:
+                    out.append(Tok(PUNCT, ',', False, False, t.file, t.line))
+                out.append(Tok(NUM, str(b), k > 0, False, t.file, t.line))
+            out.extend(x.copy() for x in params.get('suffix', []))
+        else:
+            out.extend(x.copy() for x in params.get('if_empty', []))
+        for x in out:
+            x.bol = False
+        self.stack.extend(reversed(out))
 
     def do_pragma(self, t, line):
         if not line:

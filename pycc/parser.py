@@ -569,7 +569,7 @@ class Parser:
                 self.next()
                 if self.is_('('):
                     self.next()
-                    ty = self.typename()
+                    ty = self.typename().qualified(atomic=True)
                     self.expect(')')
                     counter += OTHER_
                 else:
@@ -955,7 +955,7 @@ class Parser:
                     ty = build(base)
                     quals_from_array = None
                     vla_side = ty.vla_len if ty.kind == ARRAY and ty.vla_len is not None else None
-                    if ty.kind == ARRAY:
+                    if ty.kind == ARRAY and not ty.vector:
                         q = ty.attrs
                         ty = pointer_to(ty.base)
                         if q:
@@ -987,7 +987,7 @@ class Parser:
         def f(ret):
             if ret.kind == FUNC:
                 self.error('function cannot return a function')
-            if ret.kind == ARRAY:
+            if ret.kind == ARRAY and not ret.vector:
                 self.error('function cannot return an array')
             t = func_type(ret, params, variadic, oldstyle)
             t.pobjs = pobjs
@@ -1852,6 +1852,8 @@ class Parser:
                 asm_name = s
             dattrs.extend(self.attributes())
             allattrs = attr.attrs + dattrs
+            if ty != 'auto' and attr.storage != 'typedef' and any(a[0] in ('vector_size', 'mode') for a in allattrs):
+                ty = self.apply_type_attrs(ty, [a for a in allattrs if a[0] in ('vector_size', 'mode')])
             if attr.storage == 'typedef':
                 ty = self.apply_type_attrs(ty, allattrs)
                 if ty.has_vla() if ty.kind == ARRAY else False:
@@ -2313,6 +2315,9 @@ class Parser:
                     k = Init(ty.base)
                     k.expr = Node('num', ty.base, val=wrap_int(int.from_bytes(data[i * es:(i + 1) * es], 'little'), ty.base))
                     it.kids[i] = k
+                return
+            if ty.vector and expr.ty.vector and expr.ty.size == ty.size:
+                it.expr = expr
                 return
             if expr.ty.kind == ARRAY and is_compatible(expr.ty.base, ty.base, quals=False) and expr.kind in ('complit', 'var', 'member', 'deref'):
                 it.expr = expr
@@ -3123,10 +3128,17 @@ class Parser:
 
     def rvalue(self, e):
         """Array/function decay for use as a value."""
-        k = e.ty.kind
-        if k == ARRAY or k == FUNC:
+        ty = e.ty
+        k = ty.kind
+        if (k == ARRAY and not ty.vector) or k == FUNC:
             return self.decay(e)
+        if ty.atomic and (ty.is_integer() or k == PTR) and e.kind in ('var', 'deref', 'member') and not self.in_sizeof:
+            return Node('atomic_load', ty.unqual(), lst=[Node('addr', pointer_to(ty), a=e, tok=e.tok)], tok=e.tok)
         return e
+
+    def atomic_lvalue(self, e):
+        t = e.ty
+        return t.atomic and (t.is_integer() or t.kind == PTR) and not (e.kind == 'member' and e.val.is_bitfield)
 
     def cast(self, e, ty):
         et = e.ty
@@ -3183,6 +3195,12 @@ class Parser:
     def assign_conv(self, e, ty, tok=None):
         """Convert e to type ty as if by assignment."""
         e = self.rvalue(e)
+        if ty.vector or e.ty.vector:
+            if ty.vector and e.ty.vector and ty.size == e.ty.size:
+                return e
+            if ty.vector and e.ty.is_arith():
+                return self.vector_splat(e, ty)
+            self.error('incompatible vector types in assignment', tok or e.tok)
         if ty.kind in (STRUCT, UNION):
             if e.ty.kind not in (STRUCT, UNION) or e.ty.rec is not ty.rec:
                 if ty.kind == UNION and ty.rec.transparent:
@@ -3214,6 +3232,8 @@ class Parser:
         a = self.rvalue(a)
         b = self.rvalue(b)
         ta, tb = a.ty, b.ty
+        if ta.vector or tb.vector:
+            return self.vector_binary(kind, a, b, tok)
         if ta.complex or tb.complex:
             if kind in ('gt', 'ge', 'lt', 'le'):
                 self.error('invalid operands to comparison (complex)', tok)
@@ -3302,6 +3322,8 @@ class Parser:
 
     def new_unary_neg(self, e, tok):
         e = self.rvalue(e)
+        if e.ty.vector:
+            return self.vector_unary('neg', e, tok)
         if e.ty.complex:
             return self.complex_unary('neg', e, tok)
         e = self.promote(e)
@@ -3349,11 +3371,13 @@ class Parser:
     def new_assign(self, lhs, rhs, tok, init=False):
         if not init:
             self.check_lvalue(lhs, tok)
-            if lhs.ty.kind == ARRAY:
+            if lhs.ty.kind == ARRAY and not lhs.ty.vector:
                 self.error('array type is not assignable', tok)
         if lhs.ty.const and not init:
             self.warn('assignment to const-qualified lvalue', tok)
         rhs = self.assign_conv(rhs, lhs.ty.unqual() if lhs.ty.kind not in (STRUCT, UNION) else lhs.ty, tok)
+        if self.atomic_lvalue(lhs) and not init:
+            return Node('atomic_assign', lhs.ty.unqual(), lst=[Node('addr', pointer_to(lhs.ty), a=lhs, tok=tok), rhs], tok=tok)
         return Node('assign', lhs.ty, a=lhs, b=rhs, tok=tok)
 
     # ------------------------------------------------------------------
@@ -3383,8 +3407,17 @@ class Parser:
         self.check_lvalue(lhs, tok)
         rhs = self.rvalue(rhs)
         lt = lhs.ty
-        if lt.complex or rhs.ty.complex or lt.kind == INT128 or rhs.ty.kind == INT128:
+        if lt.complex or rhs.ty.complex or lt.kind == INT128 or rhs.ty.kind == INT128 or lt.vector:
             return self.complex_opassign(op, lhs, rhs, tok)
+        amap = {'add': 'add', 'sub': 'sub', 'band': 'and', 'bor': 'or', 'bxor': 'xor'}
+        if self.atomic_lvalue(lhs) and op in amap and rhs.ty.is_integer():
+            addr = Node('addr', pointer_to(lt), a=lhs, tok=tok)
+            if lt.kind == PTR:
+                es = self.elem_size_node(lt.base) if lt.base.kind not in (VOID, FUNC) else Node('num', ty_long, val=1)
+                r = self.new_binary('mul', self.cast(rhs, ty_long), self.cast(es, ty_long), tok)
+            else:
+                r = self.cast(rhs, lt.unqual())
+            return Node('atomic_rmw', lt.unqual(), val=(amap[op], True), lst=[addr, r], tok=tok)
         if lt.kind == PTR:
             if op not in ('add', 'sub') or not rhs.ty.is_integer():
                 self.error('invalid operands to compound assignment', tok)
@@ -3557,6 +3590,8 @@ class Parser:
                         if is_compatible(m.ty.unqual(), e.ty.unqual(), quals=False):
                             return self.complit_from_member(ty, m, e, t)
                 self.error('used type where arithmetic or pointer type is required', t)
+            if ty.vector or e.ty.vector:
+                return self.vector_cast(e, ty, t)
             if ty.kind != VOID and not ty.is_scalar():
                 self.error('cast to non-scalar type', t)
             if ty.kind != VOID and not e.ty.is_scalar():
@@ -3600,12 +3635,16 @@ class Parser:
             if s == '+':
                 self.next()
                 e = self.rvalue(self.cast_expr())
+                if e.ty.vector:
+                    return e
                 if not e.ty.is_arith():
                     self.error('invalid argument type to unary +', t)
                 return self.promote(e)
             if s == '-':
                 self.next()
                 e = self.rvalue(self.cast_expr())
+                if e.ty.vector:
+                    return self.vector_unary('neg', e, t)
                 if not e.ty.is_arith():
                     self.error('invalid argument type to unary -', t)
                 return self.new_unary_neg(e, t)
@@ -3650,6 +3689,8 @@ class Parser:
             if s == '~':
                 self.next()
                 e = self.rvalue(self.cast_expr())
+                if e.ty.vector:
+                    return self.vector_unary('bnot', e, t)
                 if e.ty.complex:
                     return self.complex_unary('conj', e, t)
                 e = self.promote(e)
@@ -3760,6 +3801,10 @@ class Parser:
         else:
             self.error('cannot increment value of type %s' % type_str(ty), tok)
         kind = ('pre' if pre else 'post') + ('inc' if inc else 'dec')
+        if self.atomic_lvalue(e) and ty.kind != BOOL:
+            addr = Node('addr', pointer_to(ty), a=e, tok=tok)
+            d = self.cast(es, ty_long if ty.kind == PTR else ty.unqual())
+            return Node('atomic_rmw', ty.unqual(), val=('add' if inc else 'sub', pre), lst=[addr, d], tok=tok)
         if ty.kind == INT128 or ty.complex:
             one = Node('num', ty_int, val=1)
             if pre:
@@ -3799,6 +3844,11 @@ class Parser:
                 self.next()
                 idx = self.expr()
                 self.expect(']')
+                if e.ty.vector:
+                    base = e.ty.base
+                    p = Node('addr', pointer_to(base), a=e, tok=t)
+                    e = Node('deref', base, a=self.ptr_add(p, self.rvalue(idx), t), tok=t)
+                    continue
                 a = self.rvalue(e)
                 b = self.rvalue(idx)
                 if a.ty.kind != PTR and b.ty.kind == PTR:
@@ -4949,5 +4999,150 @@ class ComplexMixin:
 
 
 for _k, _v in list(ComplexMixin.__dict__.items()):
+    if not _k.startswith('__'):
+        setattr(Parser, _k, _v)
+
+
+
+class VectorMixin:
+    def vector_parts(self, e, pre):
+        """Return a node usable multiple times to access vector e (temp if needed)."""
+        e = self.rvalue(e)
+        if e.kind in ('var',) or self.cur_fn is None:
+            return e
+        tmp = self.new_temp(e.ty)
+        tv = Node('var', tmp.ty, val=tmp, tok=e.tok)
+        pre.append(Node('expr', a=Node('assign', tmp.ty, a=tv, b=e, tok=e.tok)))
+        return tv
+
+    def vec_elem(self, v, i):
+        base = v.ty.base
+        p = Node('addr', pointer_to(base), a=v, tok=v.tok)
+        return Node('deref', base, a=self.ptr_add(p, Node('num', ty_long, val=i), v.tok), tok=v.tok)
+
+    def vector_build(self, vty, elems, pre, tok):
+        """Build a vector value from element expressions."""
+        if self.cur_fn is None:
+            it = Init(vty)
+            for i, el in enumerate(elems):
+                k = Init(vty.base)
+                k.expr = el
+                it.kids[i] = k
+            o = self.anon_obj(vty)
+            o.init = self.global_init_data(it, vty)
+            return Node('complit', vty, val=o, tok=tok)
+        tmp = self.new_temp(vty)
+        tv = Node('var', vty, val=tmp, tok=tok)
+        st = list(pre)
+        for i, el in enumerate(elems):
+            st.append(Node('expr', a=Node('assign', vty.base, a=self.vec_elem(tv, i), b=self.cast(el, vty.base), tok=tok)))
+        st.append(Node('expr', a=tv))
+        return Node('stmtexpr', vty, lst=st, tok=tok)
+
+    def vector_splat(self, e, vty):
+        pre = []
+        if not self.is_pure(e) and self.cur_fn is not None:
+            tmp = self.new_temp(e.ty.unqual())
+            tv = Node('var', tmp.ty, val=tmp, tok=e.tok)
+            pre.append(Node('expr', a=Node('assign', tmp.ty, a=tv, b=e, tok=e.tok)))
+            e = tv
+        return self.vector_build(vty, [e] * vty.len, pre, e.tok)
+
+    def cmp_result_type(self, vty):
+        es = vty.base.size
+        et = {1: ty_schar, 2: ty_short, 4: ty_int, 8: ty_long, 16: ty_int128}[es]
+        t = array_of(et, vty.len)
+        t.vector = True
+        t.align = vty.align
+        return t
+
+    def vector_binary(self, kind, a, b, tok):
+        a = self.rvalue(a)
+        b = self.rvalue(b)
+        if kind in ('land', 'lor'):
+            self.error('invalid operands to logical operator (vector)', tok)
+        vty = a.ty if a.ty.vector else b.ty
+        pre = []
+        if a.ty.vector and b.ty.vector:
+            if a.ty.size != b.ty.size:
+                self.error('cannot combine vectors of different size', tok)
+            av = self.vector_parts(a, pre)
+            bv = self.vector_parts(b, pre)
+            ea = [self.vec_elem(av, i) for i in range(vty.len)]
+            eb = [self.vec_elem(bv, i) for i in range(vty.len)]
+        else:
+            s = b if a.ty.vector else a
+            if not self.is_pure(s) and self.cur_fn is not None:
+                tmp = self.new_temp(s.ty.unqual())
+                tv = Node('var', tmp.ty, val=tmp, tok=tok)
+                pre.append(Node('expr', a=Node('assign', tmp.ty, a=tv, b=s, tok=tok)))
+                s = tv
+            s = self.cast(s, vty.base)
+            v = self.vector_parts(a if a.ty.vector else b, pre)
+            ev = [self.vec_elem(v, i) for i in range(vty.len)]
+            es = [s] * vty.len
+            ea, eb = (ev, es) if a.ty.vector else (es, ev)
+        if kind in ('eq', 'ne', 'lt', 'le', 'gt', 'ge'):
+            rty = self.cmp_result_type(vty)
+            elems = [self.new_unary_neg(self.new_binary(kind, x, y, tok), tok) for x, y in zip(ea, eb)]
+            return self.vector_build(rty, elems, pre, tok)
+        elems = []
+        for x, y in zip(ea, eb):
+            r = self.new_binary(kind, x, y, tok)
+            elems.append(self.cast(r, vty.base))
+        return self.vector_build(vty, elems, pre, tok)
+
+    def vector_unary(self, op, e, tok):
+        pre = []
+        v = self.vector_parts(e, pre)
+        vty = v.ty
+        elems = []
+        for i in range(vty.len):
+            x = self.vec_elem(v, i)
+            if op == 'neg':
+                r = self.new_unary_neg(x, tok)
+            else:
+                r = Node('bnot', self.promote(x).ty, a=self.promote(x), tok=tok)
+            elems.append(self.cast(r, vty.base))
+        return self.vector_build(vty, elems, pre, tok)
+
+    def vector_cast(self, e, ty, tok):
+        e = self.rvalue(e)
+        if ty.vector and e.ty.vector:
+            if ty.size != e.ty.size:
+                self.error('invalid conversion between vector types of different size', tok)
+            return self.reinterpret(e, ty, tok)
+        if ty.vector:
+            if e.ty.is_scalar() and e.ty.size == ty.size:
+                return self.reinterpret(e, ty, tok)
+            self.error('invalid conversion to vector type', tok)
+        # vector -> scalar of the same size
+        if ty.kind == VOID:
+            return Node('cast', ty_void, a=e, tok=tok)
+        if ty.is_scalar() and ty.size == e.ty.size:
+            return self.reinterpret(e, ty, tok)
+        self.error('invalid conversion from vector type', tok)
+
+    def reinterpret(self, e, ty, tok):
+        """Reinterpret the bytes of e as type ty."""
+        if self.cur_fn is None:
+            self.error('vector reinterpretation not supported in static initializers', tok)
+        src = e
+        pre = []
+        if e.ty.vector or e.ty.kind in (STRUCT, UNION):
+            if e.kind not in ('var', 'deref', 'member', 'complit'):
+                src = self.vector_parts(e, pre)
+        else:
+            tmp = self.new_temp(e.ty.unqual())
+            src = Node('var', tmp.ty, val=tmp, tok=tok)
+            pre.append(Node('expr', a=Node('assign', tmp.ty, a=src, b=e, tok=tok)))
+        p = Node('cast', pointer_to(ty), a=Node('addr', pointer_to(src.ty), a=src, tok=tok), tok=tok)
+        r = Node('deref', ty, a=p, tok=tok)
+        if pre:
+            return Node('stmtexpr', ty, lst=pre + [Node('expr', a=r)], tok=tok)
+        return r
+
+
+for _k, _v in list(VectorMixin.__dict__.items()):
     if not _k.startswith('__'):
         setattr(Parser, _k, _v)

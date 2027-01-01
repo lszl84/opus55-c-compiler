@@ -696,6 +696,29 @@ class CodeGen:
                     pl.size = 8 if not is_fp(ty) else 8
                 plans.append(pl)
                 continue
+            if ty.kind == ARRAY and ty.vector:
+                if ty.size in (8, 16):
+                    if nsrn < 8:
+                        pl.kind = 'vec'
+                        pl.regs = [nsrn]
+                        nsrn += 1
+                    else:
+                        pl.kind = 'stack_agg'
+                        nsaa = (nsaa + ty.size - 1) // ty.size * ty.size
+                        pl.stack_off = nsaa
+                        nsaa += ty.size
+                else:
+                    if ngrn < 8:
+                        pl.kind = 'ref'
+                        pl.regs = [ngrn]
+                        ngrn += 1
+                    else:
+                        pl.kind = 'stack_ref'
+                        nsaa = (nsaa + 7) // 8 * 8
+                        pl.stack_off = nsaa
+                        nsaa += 8
+                plans.append(pl)
+                continue
             if is_fp(ty):
                 if nsrn < 8:
                     pl.kind = 'f'
@@ -794,7 +817,7 @@ class CodeGen:
         self.va_off = stack_size
         rt = fty.ret
         setup = self
-        if rt.kind in (STRUCT, UNION) and rt.size > 16 and is_hfa(rt) is None:
+        if (rt.kind in (STRUCT, UNION) or (rt.kind == ARRAY and rt.vector)) and rt.size > 16 and is_hfa(rt) is None:
             slot = self.alloc_slot(8, 8)
             self.struct_ret_slot = slot
             setup._now(lambda slot=slot: self.ldst('strx', S2, FP, slot))
@@ -820,6 +843,8 @@ class CodeGen:
                     setup._now(lambda po=po, r=pl.regs[0]: (self.e(A.fcvt_ds(r, r)), self.ldst('strs', r, FP, po.offset)))
                 else:
                     setup._now(lambda po=po, r=pl.regs[0]: self.ldst(store_op(po.ty), r, FP, po.offset))
+            elif k == 'vec':
+                setup._now(lambda po=po, r=pl.regs[0]: self.ldst('strd' if po.ty.size == 8 else 'strq', r, FP, po.offset))
             elif k == 'hfa':
                 bk, n = pl.hfa
                 es = 4 if bk == FLOAT else 8
@@ -1226,7 +1251,7 @@ class CodeGen:
             elif is_fp(ty):
                 r = self.fpop()
                 self.e(A.fmov(0, r, is_dbl(ty)))
-            elif ty.kind in (STRUCT, UNION) or ty.complex or ty.kind == INT128:
+            elif ty.kind in (STRUCT, UNION) or ty.complex or ty.kind == INT128 or (ty.kind == ARRAY and ty.vector):
                 r = self.ipop()
                 self.return_struct(r, ty)
             else:
@@ -1247,6 +1272,10 @@ class CodeGen:
         self.branch(self.ret_label)
 
     def return_struct(self, r, ty):
+        if ty.kind == ARRAY and ty.vector:
+            if ty.size in (8, 16):
+                self.ldst('ldrd' if ty.size == 8 else 'ldrq', 0, r, 0)
+                return
         h = is_hfa(ty)
         if h is not None:
             bk, cnt = h
@@ -2534,6 +2563,9 @@ class CodeGen:
                     self.ldst('ldrd', pl.regs[0], FP, loc[1])
                 else:
                     self.e(A.fmov(pl.regs[0], loc[1], is_dbl(a.ty)))
+            elif k == 'vec':
+                reg = val(loc)
+                self.ldst('ldrd' if a.ty.size == 8 else 'ldrq', pl.regs[0], reg, 0)
             elif k == 'hfa':
                 reg = val(loc)
                 bk, cnt = pl.hfa
@@ -2557,7 +2589,7 @@ class CodeGen:
         # spill live caller-saved temps
         saved = self.spill_live(self.ni, self.nf)
         rt = n.ty
-        if rt.kind in (STRUCT, UNION) and rt.size > 16 and is_hfa(rt) is None:
+        if (rt.kind in (STRUCT, UNION) or (rt.kind == ARRAY and rt.vector)) and rt.size > 16 and is_hfa(rt) is None:
             buf = n.c
             if buf is None:
                 buf_off = self.alloc_slot(rt.size, max(rt.align, 8))
@@ -2579,7 +2611,13 @@ class CodeGen:
             r = self.fpush()
             self.e(A.fmov(r, 0, is_dbl(rt)))
             return
-        if rt.kind in (STRUCT, UNION) or rt.complex or rt.kind == INT128:
+        if rt.kind == ARRAY and rt.vector and rt.size in (8, 16):
+            buf_off = self.alloc_slot(16, 16)
+            r = self.ipush()
+            self.add_imm(r, FP, buf_off)
+            self.ldst('strd' if rt.size == 8 else 'strq', 0, r, 0)
+            return
+        if rt.kind in (STRUCT, UNION) or rt.complex or rt.kind == INT128 or (rt.kind == ARRAY and rt.vector):
             buf = n.c
             if buf is None:
                 buf_off = self.alloc_slot(max(rt.size, 16), max(rt.align, 8))
@@ -3160,6 +3198,16 @@ class CodeGen:
         self.e(A.ldar(r, r, sz))
         if sz < 4:
             self.extend_small(r, ty)
+
+    def e_atomic_assign(self, n):
+        p, v = n.lst
+        ty = n.ty
+        sz = ty.size if ty.kind != PTR else 8
+        self.gen_expr(v)
+        self.gen_expr(p)
+        rp = self.ipop()
+        rv = self.itop()
+        self.e(A.stlr(rv, rp, sz))
 
     def e_atomic_store(self, n):
         p, v = n.lst
