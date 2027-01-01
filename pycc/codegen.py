@@ -32,7 +32,7 @@ def is_dbl(ty):
 
 
 def is_agg(ty):
-    return ty.kind in (STRUCT, UNION, ARRAY) or (ty.complex)
+    return ty.kind in (STRUCT, UNION, ARRAY) or (ty.complex or ty.kind == INT128)
 
 
 def load_op(ty):
@@ -1226,7 +1226,7 @@ class CodeGen:
             elif is_fp(ty):
                 r = self.fpop()
                 self.e(A.fmov(0, r, is_dbl(ty)))
-            elif ty.kind in (STRUCT, UNION) or ty.complex:
+            elif ty.kind in (STRUCT, UNION) or ty.complex or ty.kind == INT128:
                 r = self.ipop()
                 self.return_struct(r, ty)
             else:
@@ -1303,7 +1303,52 @@ class CodeGen:
                 self.ldst('strb', S1, r, off + j)
                 self.e(A.lsr_imm(S1, S1, 8))
 
+    def i128_switch(self, n):
+        self.gen_expr(n.a)
+        r = self.ipop()
+        self.e(A.ldp(S2, S3, r, 0))
+        uns = n.a.ty.unsigned
+        end = self.new_label()
+        M = (1 << 128) - 1
+
+        def load_const(v):
+            v &= M
+            self.mov_imm(S0, v & 0xffffffffffffffff)
+            self.mov_imm(S1, v >> 64)
+        for c in n.lst:
+            l = self.new_label()
+            c.d = l
+            lo, hi = c.val
+            if hi - lo < 16:
+                for v in range(lo, hi + 1):
+                    load_const(v)
+                    self.e(A.cmp_reg(S2, S0))
+                    self.e(A.ccmp_eq_reg(S3, S1))
+                    self.bcond(A.EQ, l)
+            else:
+                skip = self.new_label()
+                load_const(lo)
+                self.e(A.cmp_reg(S2, S0))
+                self.e(A.sbcs(ZR, S3, S1))
+                self.bcond(A.LO if uns else A.LT, skip)
+                load_const(hi)
+                self.e(A.cmp_reg(S0, S2))
+                self.e(A.sbcs(ZR, S1, S3))
+                self.bcond(A.HS if uns else A.GE, l)
+                self.bind(skip)
+        dflt = end
+        if n.val is not None:
+            dflt = self.new_label()
+            n.val.d = dflt
+        self.branch(dflt)
+        self.break_labels.append((end, len(self.cleanups)))
+        self.gen_stmt(n.b)
+        self.break_labels.pop()
+        self.bind(end)
+
     def s_switch(self, n):
+        if n.a.ty.kind == INT128:
+            return self.i128_switch(n)
         self.gen_expr(n.a)
         r = self.itop()
         x = n.a.ty.size == 8
@@ -1446,6 +1491,15 @@ class CodeGen:
         # generic
         ty = n.ty
         self.gen_expr(n)
+        if ty.kind == INT128:
+            r = self.ipop()
+            self.e(A.ldp(S0, S1, r, 0))
+            self.e(A.orr_reg(S0, S0, S1))
+            if when:
+                self.cbnz(S0, label)
+            else:
+                self.cbz(S0, label)
+            return
         if is_fp(ty):
             r = self.fpop()
             self.e(A.fcmp_zero(r, is_dbl(ty)))
@@ -1462,6 +1516,8 @@ class CodeGen:
         """Emit comparison; returns condition code for 'true'."""
         a, b = n.a, n.b
         ty = a.ty
+        if ty.kind == INT128:
+            return self.i128_compare(n)
         k = n.kind
         if is_fp(ty):
             self.gen_expr(a)
@@ -1528,12 +1584,18 @@ class CodeGen:
         v = n.val
         if isinstance(v, float):
             v = int(v)
+        if ty.kind == INT128:
+            v &= (1 << 128) - 1
+            self.mov_imm(S0, v & 0xffffffffffffffff)
+            self.mov_imm(S1, v >> 64)
+            self.i128_store_pair(S0, S1, r)
+            return
         self.mov_imm(r, v, ty.size == 8)
 
     def e_var(self, n):
         o = n.val
         ty = n.ty
-        if ty.kind in (ARRAY, FUNC, STRUCT, UNION) or ty.complex:
+        if ty.kind in (ARRAY, FUNC, STRUCT, UNION) or ty.complex or ty.kind == INT128:
             r = self.ipush()
             self.var_addr(r, o)
             return
@@ -1586,7 +1648,7 @@ class CodeGen:
         if k == 'cast' and n.ty.kind in (STRUCT, UNION, ARRAY):
             self.gen_addr(n.a)
             return
-        if n.ty.kind in (STRUCT, UNION, ARRAY) or n.ty.complex:
+        if n.ty.kind in (STRUCT, UNION, ARRAY) or n.ty.complex or n.ty.kind == INT128:
             # rvalue aggregate: value is already an address
             self.gen_expr(n)
             return
@@ -1620,7 +1682,7 @@ class CodeGen:
     def e_deref(self, n):
         ty = n.ty
         self.gen_expr(n.a)
-        if ty.kind in (ARRAY, FUNC, STRUCT, UNION, VOID) or ty.complex:
+        if ty.kind in (ARRAY, FUNC, STRUCT, UNION, VOID) or ty.complex or ty.kind == INT128:
             if ty.kind == VOID:
                 self.ipop()
             return
@@ -1639,7 +1701,7 @@ class CodeGen:
     def e_member(self, n):
         m = n.val
         ty = n.ty
-        if ty.kind in (ARRAY, STRUCT, UNION) or ty.complex:
+        if ty.kind in (ARRAY, STRUCT, UNION) or ty.complex or ty.kind == INT128:
             self.gen_addr(n)
             return
         if m.is_bitfield:
@@ -1712,7 +1774,7 @@ class CodeGen:
     def e_assign(self, n):
         lhs, rhs = n.a, n.b
         ty = n.ty
-        if ty.kind in (STRUCT, UNION) or ty.complex or ty.kind == ARRAY:
+        if ty.kind in (STRUCT, UNION) or ty.complex or ty.kind in (ARRAY, INT128):
             self.gen_expr(rhs)
             self.gen_addr(lhs)
             d = self.itop()
@@ -1752,6 +1814,15 @@ class CodeGen:
         ct = n.c if n.c is not None else lt
         bit = lhs.kind == 'member' and lhs.val.is_bitfield
         local = lhs.kind == 'var' and lhs.val.is_local and not lhs.val.has_vla
+        if not self.p.is_pure(rhs):
+            # evaluate the right operand (with its side effects) before reading the lhs
+            self.gen_expr(rhs)
+            slot = self.alloc_slot(8, 8)
+            if is_fp(rhs.ty):
+                self.ldst('strd', self.fpop(), FP, slot)
+            else:
+                self.ldst('strx', self.ipop(), FP, slot)
+            rhs = Node('slotval', rhs.ty, val=slot)
         # address
         if not local:
             if bit:
@@ -1805,6 +1876,12 @@ class CodeGen:
             else:
                 self.e(A.mov_reg(a, v))
                 self.ipop()
+
+    def e_slotval(self, n):
+        if is_fp(n.ty):
+            self.ldst('ldrd', self.fpush(), FP, n.val)
+        else:
+            self.ldst('ldrx', self.ipush(), FP, n.val)
 
     def e_preinc(self, n):
         self.incdec(n, True, True)
@@ -2018,6 +2095,11 @@ class CodeGen:
 
     def gen_binary(self, n, op):
         ty = n.ty
+        if ty.kind == INT128:
+            self.gen_expr(n.a)
+            self.gen_expr(n.b)
+            self.i128_binop(op, ty, bty=n.b.ty)
+            return
         if not is_fp(ty) and n.b.kind == 'num' and not isinstance(n.b.val, float):
             self.gen_expr(n.a)
             if self.binop_imm(op, ty, n.b.val):
@@ -2064,6 +2146,13 @@ class CodeGen:
     def e_neg(self, n):
         ty = n.ty
         self.gen_expr(n.a)
+        if ty.kind == INT128:
+            r = self.itop()
+            self.e(A.ldp(S0, S1, r, 0))
+            self.e(A.subs_reg(S0, ZR, S0))
+            self.e(A.sbc(S1, ZR, S1))
+            self.i128_store_pair(S0, S1, r)
+            return
         if is_fp(ty):
             r = self.ftop()
             self.e(A.fneg(r, r, is_dbl(ty)))
@@ -2076,6 +2165,13 @@ class CodeGen:
     def e_bnot(self, n):
         ty = n.ty
         self.gen_expr(n.a)
+        if ty.kind == INT128:
+            r = self.itop()
+            self.e(A.ldp(S0, S1, r, 0))
+            self.e(A.mvn(S0, S0))
+            self.e(A.mvn(S1, S1))
+            self.i128_store_pair(S0, S1, r)
+            return
         r = self.itop()
         self.e(A.mvn(r, r, ty.size == 8))
         if ty.size < 4:
@@ -2090,6 +2186,13 @@ class CodeGen:
             return
         ty = a.ty
         self.gen_expr(a)
+        if ty.kind == INT128:
+            r = self.itop()
+            self.e(A.ldp(S0, S1, r, 0))
+            self.e(A.orr_reg(S0, S0, S1))
+            self.e(A.cmp_imm(S0, 0))
+            self.e(A.cset(r, A.EQ))
+            return
         if is_fp(ty):
             f = self.fpop()
             r = self.ipush()
@@ -2197,7 +2300,7 @@ class CodeGen:
             for s in n.lst:
                 self.gen_stmt(s)
         ty = n.ty
-        if addr or ty.kind in (ARRAY, STRUCT, UNION) or ty.complex:
+        if addr or ty.kind in (ARRAY, STRUCT, UNION) or ty.complex or ty.kind == INT128:
             r = self.ipush()
             self.var_addr(r, o)
             return
@@ -2251,6 +2354,8 @@ class CodeGen:
             return
         fk = frm.kind
         tk = to.kind
+        if (fk == INT128 or tk == INT128) and tk != VOID:
+            return self.i128_convert(frm, to)
         if tk in (STRUCT, UNION, ARRAY) or fk in (STRUCT, UNION, ARRAY, FUNC):
             return
         if tk == VOID:
@@ -2474,7 +2579,7 @@ class CodeGen:
             r = self.fpush()
             self.e(A.fmov(r, 0, is_dbl(rt)))
             return
-        if rt.kind in (STRUCT, UNION) or rt.complex:
+        if rt.kind in (STRUCT, UNION) or rt.complex or rt.kind == INT128:
             buf = n.c
             if buf is None:
                 buf_off = self.alloc_slot(max(rt.size, 16), max(rt.align, 8))
@@ -2506,6 +2611,151 @@ class CodeGen:
         else:
             self.e(A.mov_reg(r, 0, rt.size == 8 or rt.kind == PTR))
 
+
+    # ---- __int128 support (values live in memory; registers hold addresses)
+    def i128_slot_addr(self, r):
+        slot = self.alloc_slot(16, 16)
+        self.add_imm(r, FP, slot)
+
+    def i128_store_pair(self, lo, hi, r):
+        """Store lo/hi into a fresh slot and put its address in r."""
+        slot = self.alloc_slot(16, 16)
+        self.add_imm(r, FP, slot)
+        self.e(A.stp(lo, hi, r, 0))
+
+    def i128_rt_call(self, name, nargs_int_pairs, result):
+        """Registers x0.. already hold arguments. result: 'i128', 'd', 's'."""
+        saved = self.spill_live(self.ni, self.nf)
+        sym = '_' + name
+        self.obj.sym(sym)
+        self.reloc(ARM64_RELOC_BRANCH26, sym, 1)
+        self.e(A.bl(0))
+        self.restore_live(saved)
+        if result == 'i128':
+            r = self.ipush()
+            slot = self.alloc_slot(16, 16)
+            self.add_imm(r, FP, slot)
+            self.e(A.stp(0, 1, r, 0))
+            return r
+        f = self.fpush()
+        self.e(A.fmov(f, 0, result == 'd'))
+        return f
+
+    def i128_binop(self, op, ty, b_is_int=False, bty=None):
+        uns = ty.unsigned
+        if op in ('div', 'mod', 'shl', 'shr'):
+            rb = self.ipop()
+            ra = self.ipop()
+            self.e(A.ldp(0, 1, ra, 0))
+            if op in ('shl', 'shr'):
+                if bty is not None and bty.kind == INT128:
+                    self.ldst('ldrx', 2, rb, 0)
+                else:
+                    self.e(A.mov_reg(2, rb, False))
+                name = {'shl': '__ashlti3', 'shr': '__lshrti3' if uns else '__ashrti3'}[op]
+            else:
+                self.e(A.ldp(2, 3, rb, 0))
+                name = {('div', False): '__divti3', ('div', True): '__udivti3',
+                        ('mod', False): '__modti3', ('mod', True): '__umodti3'}[(op, uns)]
+            self.i128_rt_call(name, 2, 'i128')
+            return
+        rb = self.ipop()
+        ra = self.itop()
+        self.e(A.ldp(S0, S1, ra, 0))
+        self.e(A.ldp(S2, S3, rb, 0))
+        if op == 'add':
+            self.e(A.adds_reg(S0, S0, S2))
+            self.e(A.adc(S1, S1, S3))
+        elif op == 'sub':
+            self.e(A.subs_reg(S0, S0, S2))
+            self.e(A.sbc(S1, S1, S3))
+        elif op == 'mul':
+            self.e(A.mul(ra, S0, S3))
+            self.e(A.madd(ra, S1, S2, ra))
+            self.e(A.umulh(rb, S0, S2))
+            self.e(A.add_reg(S1, ra, rb))
+            self.e(A.mul(S0, S0, S2))
+        elif op == 'band':
+            self.e(A.and_reg(S0, S0, S2))
+            self.e(A.and_reg(S1, S1, S3))
+        elif op == 'bor':
+            self.e(A.orr_reg(S0, S0, S2))
+            self.e(A.orr_reg(S1, S1, S3))
+        elif op == 'bxor':
+            self.e(A.eor_reg(S0, S0, S2))
+            self.e(A.eor_reg(S1, S1, S3))
+        else:
+            self.error('internal: bad __int128 op ' + op)
+        self.i128_store_pair(S0, S1, ra)
+
+    def i128_compare(self, n):
+        a, b = n.a, n.b
+        k = n.kind
+        uns = a.ty.unsigned
+        self.gen_expr(a)
+        self.gen_expr(b)
+        rb = self.ipop()
+        ra = self.ipop()
+        self.e(A.ldp(S0, S1, ra, 0))
+        self.e(A.ldp(S2, S3, rb, 0))
+        if k in ('eq', 'ne'):
+            self.e(A.eor_reg(S0, S0, S2))
+            self.e(A.eor_reg(S1, S1, S3))
+            self.e(A.orr_reg(S0, S0, S1))
+            self.e(A.cmp_imm(S0, 0))
+            return A.EQ if k == 'eq' else A.NE
+        if k == 'lt':
+            self.e(A.cmp_reg(S0, S2))
+            self.e(A.sbcs(ZR, S1, S3))
+            return A.LO if uns else A.LT
+        # le: !(b < a)
+        self.e(A.cmp_reg(S2, S0))
+        self.e(A.sbcs(ZR, S3, S1))
+        return A.HS if uns else A.GE
+
+    def i128_convert(self, frm, to):
+        fk, tk = frm.kind, to.kind
+        if fk == INT128 and tk == INT128:
+            return
+        if tk == INT128:
+            if is_fp(frm):
+                f = self.fpop()
+                self.e(A.fmov(0, f, is_dbl(frm)))
+                d = is_dbl(frm)
+                name = ('__fixuns' if to.unsigned else '__fix') + ('dfti' if d else 'sfti')
+                self.i128_rt_call(name, 1, 'i128')
+                return
+            r = self.itop()
+            fsz = 8 if fk in (PTR, FUNC, ARRAY) else frm.size
+            funs = frm.unsigned or fk in (PTR, BOOL)
+            if fsz < 8:
+                self.e(A.uxtw(S0, r) if funs else A.sxtw(S0, r))
+            else:
+                self.e(A.mov_reg(S0, r))
+            if funs:
+                self.e(A.movz(S1, 0))
+            else:
+                self.e(A.asr_imm(S1, S0, 63))
+            self.i128_store_pair(S0, S1, r)
+            return
+        # from INT128
+        if is_fp(to):
+            r = self.ipop()
+            self.e(A.ldp(0, 1, r, 0))
+            d = is_dbl(to)
+            name = ('__floatunti' if frm.unsigned else '__floatti') + ('df' if d else 'sf')
+            self.i128_rt_call(name, 1, 'd' if d else 's')
+            return
+        r = self.itop()
+        if tk == BOOL:
+            self.e(A.ldp(S0, S1, r, 0))
+            self.e(A.orr_reg(S0, S0, S1))
+            self.e(A.cmp_imm(S0, 0))
+            self.e(A.cset(r, A.NE))
+            return
+        self.ldst('ldrx', r, r, 0)
+        self.convert(ty_ulong if frm.unsigned else ty_long, to)
+
     # ---- misc builtins
     def e_va_start(self, n):
         # ap = x29 + 16 + va_off
@@ -2521,7 +2771,7 @@ class CodeGen:
         a = self.itop()
         p = self.ipush()
         self.ldst('ldrx', p, a, 0)
-        if ty.kind in (STRUCT, UNION) or ty.complex:
+        if ty.kind in (STRUCT, UNION) or ty.complex or ty.kind == INT128:
             if ty.size > 16:
                 self.add_imm(S0, p, 8)
                 self.ldst('strx', S0, a, 0)
@@ -2772,6 +3022,13 @@ class CodeGen:
                 self.e(A.and_reg(S1, S1, ra))
                 self.e(A.sub_reg(S2, S2, S1))
             unsigned128 = not a_s and not b_s
+        if rty.kind == INT128:
+            self.e(A.stp(S3, S2, rp, 0))
+            if rs or unsigned128:
+                self.e(A.movz(rp, 0, 0, False))
+            else:
+                self.e(A.lsr_imm(rp, S2, 63))
+            return
         # store truncated result
         self.ldst(store_op(rty) if rty.kind != BOOL else 'strb', S3, rp, 0)
         # overflow flag -> rp

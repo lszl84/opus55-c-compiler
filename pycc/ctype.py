@@ -246,8 +246,13 @@ def new_record(tag, is_union):
     return t
 
 
+_enum_id = [0]
+
+
 def enum_type():
     t = Type(ENUM, 4, 4, True)
+    _enum_id[0] += 1
+    t.origin = _enum_id[0]
     return t
 
 
@@ -279,7 +284,7 @@ def is_compatible(a, b, quals=True):
     if k in (FLOAT, DOUBLE, LDOUBLE, VOID):
         return a.complex == b.complex
     if k == ENUM:
-        return a.rec is b.rec if (a.rec is not None or b.rec is not None) else a.unsigned == b.unsigned
+        return a.origin == b.origin
     if k == PTR:
         return is_compatible(a.base, b.base)
     if k == ARRAY:

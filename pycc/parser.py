@@ -954,6 +954,7 @@ class Parser:
                     build, name, pattrs = self.declarator(abstract=True)
                     ty = build(base)
                     quals_from_array = None
+                    vla_side = ty.vla_len if ty.kind == ARRAY and ty.vla_len is not None else None
                     if ty.kind == ARRAY:
                         q = ty.attrs
                         ty = pointer_to(ty.base)
@@ -966,6 +967,8 @@ class Parser:
                     o = Obj(name.text if name else None, ty, True)
                     o.is_param = True
                     o.tok = name or pt
+                    if vla_side is not None and not self.is_pure(vla_side):
+                        o.attrs = {'vla_side': vla_side}
                     for a in attr.attrs + pattrs:
                         if a[0] == 'unused':
                             pass
@@ -1678,6 +1681,10 @@ class Parser:
         o.params = params
         self.label_scopes = []
         pre = []
+        # side effects of parameter array size expressions (e.g. int a[n++])
+        for po in params:
+            if isinstance(po.attrs, dict) and 'vla_side' in po.attrs:
+                pre.append(Node('expr', a=Node('cast', ty_void, a=po.attrs['vla_side'])))
         # VLA parameter sizes
         for po in params:
             if po.ty.kind == PTR and po.ty.base.has_vla():
@@ -2949,12 +2956,12 @@ class Parser:
         elif k == 'bxor':
             r = a ^ b
         elif k == 'shl':
-            if b < 0 or b >= 64:
+            if b < 0 or b >= ty.size * 8:
                 r = 0
             else:
                 r = a << b
         elif k == 'shr':
-            if b < 0 or b >= 64:
+            if b < 0 or b >= ty.size * 8:
                 r = 0 if (ty.unsigned or a >= 0) else -1
             else:
                 r = a >> b
@@ -3376,7 +3383,7 @@ class Parser:
         self.check_lvalue(lhs, tok)
         rhs = self.rvalue(rhs)
         lt = lhs.ty
-        if lt.complex or rhs.ty.complex:
+        if lt.complex or rhs.ty.complex or lt.kind == INT128 or rhs.ty.kind == INT128:
             return self.complex_opassign(op, lhs, rhs, tok)
         if lt.kind == PTR:
             if op not in ('add', 'sub') or not rhs.ty.is_integer():
@@ -3753,6 +3760,21 @@ class Parser:
         else:
             self.error('cannot increment value of type %s' % type_str(ty), tok)
         kind = ('pre' if pre else 'post') + ('inc' if inc else 'dec')
+        if ty.kind == INT128 or ty.complex:
+            one = Node('num', ty_int, val=1)
+            if pre:
+                return self.complex_opassign('add' if inc else 'sub', e, one, tok)
+            # post: ({ p = &e; t = *p; *p = t +/- 1; t; })
+            pty = pointer_to(ty)
+            pt = self.new_temp(pty)
+            tt = self.new_temp(ty.unqual())
+            pv = Node('var', pty, val=pt, tok=tok)
+            tv = Node('var', tt.ty, val=tt, tok=tok)
+            st = [Node('expr', a=Node('assign', pty, a=pv, b=Node('addr', pty, a=e, tok=tok), tok=tok)),
+                  Node('expr', a=Node('assign', tt.ty, a=tv, b=Node('deref', ty, a=pv, tok=tok), tok=tok)),
+                  Node('expr', a=self.new_assign(Node('deref', ty, a=pv, tok=tok), self.new_binary('add' if inc else 'sub', tv, one, tok), tok)),
+                  Node('expr', a=tv)]
+            return Node('stmtexpr', tt.ty, lst=st, tok=tok)
         return Node(kind, ty, a=e, b=es, tok=tok)
 
     def postfix(self):
@@ -4334,7 +4356,12 @@ class Parser:
         if name == '__builtin_va_copy':
             return Node('cast', ty_void, a=self.new_assign(args[0], args[1], tok), tok=tok)
         if name in ('__builtin_expect', '__builtin_expect_with_probability'):
-            return self.cast(arg(0), ty_long)
+            r = self.cast(arg(0), ty_long)
+            for x in args[1:]:
+                x = self.rvalue(x)
+                if not self.is_pure(x):
+                    r = Node('comma', r.ty, a=Node('cast', ty_void, a=x), b=r, tok=tok)
+            return r
         if name == '__builtin_assume_aligned':
             return arg(0)
         if name in ('__builtin_unreachable',):

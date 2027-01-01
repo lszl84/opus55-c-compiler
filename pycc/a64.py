@@ -631,3 +631,15 @@ def adc(rd, rn, rm, x=True):
 
 def sbc(rd, rn, rm, x=True):
     return (0xDA000000 if x else 0x5A000000) | (rm << 16) | (rn << 5) | rd
+
+
+def sbcs(rd, rn, rm, x=True):
+    return (0xFA000000 if x else 0x7A000000) | (rm << 16) | (rn << 5) | rd
+
+
+def ccmp_eq_reg(rn, rm, x=True):
+    """ccmp rn, rm, #0, eq  (if EQ compare, else set flags to nzcv=0 -> NE)"""
+    return (0xFA400000 if x else 0x7A400000) | (rm << 16) | (A_EQ << 12) | (rn << 5) | 0
+
+
+A_EQ = 0
